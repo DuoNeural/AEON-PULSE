@@ -12,11 +12,16 @@ from .philox import philox_dropout
 
 try:
     from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+    try:
+        from torch.nn.attention.flex_attention import AuxRequest
+    except ImportError:
+        AuxRequest = None
     HAS_FLEX_ATTN = True
 except Exception:
     HAS_FLEX_ATTN = False
     flex_attention = None
     create_block_mask = None
+    AuxRequest = None
 
 
 class RMSNorm(nn.Module):
@@ -94,7 +99,7 @@ class KAMSlidingWindowAttention(nn.Module):
         q = self._apply_kam_rope(q)
         k = self._apply_kam_rope(k)
 
-        if self._can_use_flex(x):
+        if self._can_use_flex(q):
             key = (T, str(x.device))
             block_mask = self._block_mask_cache.get(key)
             if block_mask is None:
@@ -108,7 +113,11 @@ class KAMSlidingWindowAttention(nn.Module):
                     device=x.device,
                 )
                 self._block_mask_cache[key] = block_mask
-            out_real, lse = flex_attention(q, k, v, block_mask=block_mask, return_lse=True)
+            if AuxRequest is not None:
+                out_real, aux = flex_attention(q, k, v, block_mask=block_mask, return_aux=AuxRequest(lse=True))
+                lse = aux.lse
+            else:
+                out_real, lse = flex_attention(q, k, v, block_mask=block_mask, return_lse=True)
             # Exact algebraic virtual zero-value sink identity: O_new = O_real * sigmoid(lse - z_sink_h)
             sink_scale = torch.sigmoid(lse.float() - self.z_sink.float().view(1, H, 1)).unsqueeze(-1)
             out = (out_real.float() * sink_scale).to(x.dtype)
@@ -139,19 +148,20 @@ class SwiGLUChannelMixer(nn.Module):
         self.d_ff = cfg.d_ff
         self.dropout = cfg.dropout
         self.layer_idx = layer_idx
+        self.register_buffer("layer_id_t", torch.tensor(layer_idx, dtype=torch.int64), persistent=False)
 
         self.gate_up = nn.Linear(cfg.d_s, 2 * cfg.d_ff, bias=False)
         self.down = nn.Linear(cfg.d_ff, cfg.d_s, bias=False)
         nn.init.normal_(self.down.weight, mean=0.0, std=0.02 / math.sqrt(2.0 * cfg.n_layers))
 
-    def single_pass(self, x: torch.Tensor, step_idx: int, iter_idx: int = 0) -> torch.Tensor:
+    def single_pass(self, x: torch.Tensor, step_idx: int | torch.Tensor, iter_idx: int = 0) -> torch.Tensor:
         gu = self.gate_up(x)
         gate, up = torch.chunk(gu, 2, dim=-1)
         h = F.silu(gate) * up
-        h = philox_dropout(h, self.dropout, self.training, step_idx, self.layer_idx, subblock_id=1, iter_idx=iter_idx)
+        h = philox_dropout(h, self.dropout, self.training, step_idx, self.layer_id_t, subblock_id=1, iter_idx=iter_idx)
         return self.down(h)
 
-    def forward(self, x: torch.Tensor, step_idx: int = 0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, step_idx: int | torch.Tensor = 0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         out = self.single_pass(x, step_idx=step_idx, iter_idx=0)
         zero = out.new_zeros(())
         one = out.new_ones(())
@@ -167,6 +177,7 @@ class HolographicThroatMixer(nn.Module):
         self.k_max = cfg.throat_inner_steps
         self.rho_min = cfg.rho_min
         self.layer_idx = layer_idx
+        self.register_buffer("layer_id_t", torch.tensor(layer_idx, dtype=torch.int64), persistent=False)
 
         self.core = SwiGLUChannelMixer(cfg, layer_idx=layer_idx)
         self.inner_norm = RMSNorm(cfg.d_s)
@@ -174,7 +185,7 @@ class HolographicThroatMixer(nn.Module):
         nn.init.zeros_(self.halt_gate.weight)
         nn.init.constant_(self.halt_gate.bias, -0.4)
 
-    def forward(self, x: torch.Tensor, step_idx: int = 0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, step_idx: int | torch.Tensor = 0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, D_s = x.shape
         x_cur = x
         y_prev = None
@@ -234,6 +245,7 @@ class AEONPulseLayer(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.layer_idx = layer_idx
+        self.register_buffer("layer_id_t", torch.tensor(layer_idx, dtype=torch.int64), persistent=False)
         self.is_attn = ((layer_idx % cfg.attn_every) == (cfg.attn_every - 1))
         self.in_throat = (cfg.throat_start <= layer_idx < cfg.throat_end)
 
@@ -259,8 +271,27 @@ class AEONPulseLayer(nn.Module):
         else:
             self.mixer_G = SwiGLUChannelMixer(cfg, layer_idx=layer_idx)
 
+        self._compiled_F = (
+            torch.compile(self._run_F_uncompiled, fullgraph=True, dynamic=False)
+            if cfg.compile_subblocks
+            else self._run_F_uncompiled
+        )
+        self._compiled_G = (
+            torch.compile(self._run_G_uncompiled, fullgraph=True, dynamic=False)
+            if cfg.compile_subblocks
+            else self._run_G_uncompiled
+        )
         self.last_act_temp: Optional[torch.Tensor] = None
         self.last_k_mean: Optional[torch.Tensor] = None
+
+    def _run_F_uncompiled(self, p_tilde: torch.Tensor) -> torch.Tensor:
+        h = self.norm_F(p_tilde).to(self.norm_F.weight.dtype)
+        return self.mixer_F(h).to(p_tilde.dtype)
+
+    def _run_G_uncompiled(self, c_next: torch.Tensor, step_t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h = self.norm_G(c_next).to(self.norm_G.weight.dtype)
+        out, k_mean, p_loss = self.mixer_G(h, step_idx=step_t)
+        return out.to(c_next.dtype), k_mean.to(c_next.dtype), p_loss.to(c_next.dtype)
 
     def gammas(self) -> Tuple[torch.Tensor, torch.Tensor]:
         gF = self.cfg.dhp_floor + F.softplus(self.alpha_F)
@@ -277,16 +308,19 @@ class AEONPulseLayer(nn.Module):
         cos_t, sin_t = torch.cos(th), torch.sin(th)
         return cos_t * c_tilde + sin_t * p_tilde, -sin_t * c_tilde + cos_t * p_tilde
 
-    def forward_F(self, p_tilde: torch.Tensor, step_idx: int = 0) -> torch.Tensor:
-        normed = self.norm_F(p_tilde)
-        out = self.mixer_F(normed)
+    def forward_F(self, p_tilde: torch.Tensor, step_idx: int | torch.Tensor = 0) -> torch.Tensor:
+        out = self._compiled_F(p_tilde)
         return philox_dropout(
-            out, self.cfg.dropout, self.training, step_idx, self.layer_idx, subblock_id=0, iter_idx=0
+            out, self.cfg.dropout, self.training, step_idx, self.layer_id_t, subblock_id=0, iter_idx=0
         )
 
-    def forward_G(self, c_next: torch.Tensor, step_idx: int = 0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        normed = self.norm_G(c_next)
-        return self.mixer_G(normed, step_idx=step_idx)
+    def forward_G(self, c_next: torch.Tensor, step_idx: int | torch.Tensor = 0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        step_t = (
+            step_idx.to(device=c_next.device, dtype=torch.int64)
+            if isinstance(step_idx, torch.Tensor)
+            else self.layer_id_t.new_tensor(step_idx)
+        )
+        return self._compiled_G(c_next, step_t)
 
     def scan_F(self, p_tilde: torch.Tensor) -> torch.Tensor:
         """Compiled sub-block alias matching Gate-0 test contract."""
@@ -326,13 +360,18 @@ class ReversibleStackFunction(torch.autograd.Function):
         ponder_total = c0.new_zeros(())
 
         B, T, D_s = c0.shape
+        step_t = (
+            step_idx.to(device=c0.device, dtype=torch.int64)
+            if isinstance(step_idx, torch.Tensor)
+            else torch.tensor(step_idx, device=c0.device, dtype=torch.int64)
+        )
         with torch.no_grad():
             for l, layer in enumerate(layers):
                 gF, gG = layer.gammas()
                 c_tilde, p_tilde = layer.rotate_fwd(c, p)
-                delta_c = gF.to(c.dtype) * layer.forward_F(p_tilde, step_idx=step_idx)
+                delta_c = gF.to(c.dtype) * layer.forward_F(p_tilde, step_idx=step_t)
                 c = c_tilde + delta_c
-                g_out, k_mean, p_loss = layer.forward_G(c, step_idx=step_idx)
+                g_out, k_mean, p_loss = layer.forward_G(c, step_idx=step_t)
                 delta_p = gG.to(p.dtype) * g_out
                 p = p_tilde + delta_p
 
@@ -345,9 +384,11 @@ class ReversibleStackFunction(torch.autograd.Function):
 
         act_temps = torch.stack(act_temps_vals)  # shape (L,)
         ctx.layers = layers
-        ctx.step_idx = step_idx
+        ctx.step_idx = step_t
         ctx.anchor_taps = tuple(anchor_taps)
         ctx.param_counts = [len(list(layer.parameters())) for layer in layers]
+        ctx.autocast_enabled = torch.is_autocast_enabled(c0.device.type)
+        ctx.autocast_dtype = torch.get_autocast_dtype(c0.device.type) if ctx.autocast_enabled else None
         ctx.save_for_backward(c.detach(), p.detach())
         return (c, p, act_temps, ponder_total, *taps_list)
 
@@ -386,7 +427,9 @@ class ReversibleStackFunction(torch.autograd.Function):
 
             # 2. Local recompute + backward of G_l (O(1) single-layer graph)
             c_var = c_cur.detach().requires_grad_(True)
-            with torch.enable_grad():
+            with torch.enable_grad(), torch.amp.autocast(
+                c_cur.device.type, enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype
+            ):
                 _, gG = layer.gammas()
                 g_out, _, p_loss_G = layer.forward_G(c_var, step_idx=step_idx)
                 delta_P = gG.to(p_cur.dtype) * g_out
@@ -410,7 +453,9 @@ class ReversibleStackFunction(torch.autograd.Function):
 
             # 3. Local recompute + backward of F_l
             p_tilde_var = p_tilde.detach().requires_grad_(True)
-            with torch.enable_grad():
+            with torch.enable_grad(), torch.amp.autocast(
+                c_cur.device.type, enabled=ctx.autocast_enabled, dtype=ctx.autocast_dtype
+            ):
                 gF, _ = layer.gammas()
                 delta_C = gF.to(c_cur.dtype) * layer.forward_F(p_tilde_var, step_idx=step_idx)
                 T_F = delta_C.pow(2).sum() / (2.0 * B * T * D_s)

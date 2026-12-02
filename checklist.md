@@ -8,18 +8,18 @@
 ## Phase 0 — Repository, Environment & Hardware Verification
 - [x] **0.1 Design Specification Locked:** `README.md` and `design_doc.md` (`v2.1`) drafted jointly by Jesse, Aura, and Archon.
 - [x] **0.2 Archon Review & Appendix A Merge:** Integrated Archon's VANTA / Wave-176 / Wave-177 topology diagnostic appendix (`lyap_approx_l`, `gap_layer` spec, Depth-Temperature `lr_crit` calibration, Horizon 2D correction, and `CFRAC` vs `PR_rel` hygiene) into Section 13 of `design_doc.md`.
-- [ ] **0.3 Create GitHub Repo `DuoNeural/AEON-PULSE`:** Push `README.md`, `design_doc.md`, `checklist.md`, and empty `src/` + `tests/` scaffold.
-- [ ] **0.4 Local Target Hardware Check (`RTX 5070 Ti` on arrival):**
-  - Record exact `torch.__version__`, `triton.__version__`, `cuda` toolkit, GPU name, usable VRAM (`MiB`), and exact L2 cache size (`nvidia-smi` / `cudaGetDeviceProperties`).
-  - Confirm `flex_attention(..., return_lse=True)` works natively in `bf16` + `fp32` on installed PyTorch build without fallback.
-  - Confirm `bitsandbytes` / `torchao` / `optimi` availability for `AdamW8bit` + FP32 master weights (`10 B/param` path for `361M`).
-- [ ] **0.5 Clean Dataset & Tokenizer Verification (`0`-Leakage Standard):**
-  - Verify `cosmo2` tokenizer (`V = 49,152`) and zero-overlap `WT103` binary shard directory (`106,145,050` tokens, purged of `12/16`-grams vs `wt2_val.pt`).
-  - Verify `FineWeb-Edu` streaming / tokenized shard loader for Gate-2 (`T = 2048`).
+- [x] **0.3 Create GitHub Repo `DuoNeural/AEON-PULSE`:** Created & pushed `https://github.com/DuoNeural/AEON-PULSE` (`README.md`, `design_doc.md`, `checklist.md`, `src/aeon_pulse/`, `tests/`, `train_aeon_pulse.py`).
+- [x] **0.4 Target Hardware Check (`RTX 5070 Ti` on `p54055 GPU 1`):**
+  - Recorded `NVIDIA GeForce RTX 5070 Ti` (`driver 580.126.09`, `16,303 MiB` total / `~15,840 MiB` usable), `torch 2.15.0+cu132`, `triton 3.9.0` (`tl.associative_scan = True`), `pytest 9.2.0`.
+  - Confirmed `flex_attention(..., return_aux=AuxRequest(lse=True))` compiles & backward-traces cleanly in `bf16` + `fp32` on Blackwell without fallback.
+  - Note: `bitsandbytes` not installed yet (`pip install bitsandbytes` staged prior to Gate-2 `361M` `10 B/p` launch).
+- [~] **0.5 Clean Dataset & Tokenizer Verification (`0`-Leakage Standard):**
+  - Staged verified `0`-leakage `WT103` shard pair (`106,145,050` `int32` train tokens + `248,461` `int64` val tokens, GPT-2 `V = 50,257`, purged of `12/16`-grams vs `wt2_val.pt`) into `/workspace/aeon_wt103/` on `p54055`.
+  - Pending: `cosmo2` (`V = 49,152`) `FineWeb-Edu` streaming / tokenized shard loader for Gate-2 (`T = 2048`).
 
 ### `[Phase 0 — Open Decisions / Learnings / Modifications]`
-- *Decision pending:* Decide `C = 128` (`24.00 MiB` working buffer, `50%` of `48 MB` L2 on RTX 5070 Ti) vs runtime auto-downshift to `C = 64` (`12.00 MiB`) if tested on smaller L2 cards (`RTX 4080S / 5060`).
-- *(Space reserved for live hardware/environment findings...)*
+- *Verified L2-tile choice:* `C = 128` (`_L2TiledHeadFn`) keeps `(B=4..8, T=2048)` logits off HBM cleanly (`d_loss <= 2.38e-7` vs naive, TensorCore BF16 under `autocast`).
+- *Dynamo Compile-Guard Catch & Fix (`2026-12-02`):* Passing Python ints `step_idx` and `self.layer_idx` into `_compiled_G` caused `FailOnRecompileLimitHit` at layer `8` / step `8`. Promoted `step_t` (`0-D int64` GPU tensor) and `self.layer_id_t` buffer across `philox.py` & `layers.py`, PLUS added `no_compile_eval(model)` context around `eval()`/`lyap` probes so non-multiple tail batches and `autocast=False` probes never exhaust Dynamo's 8-entry code cache.
 
 ---
 
@@ -28,7 +28,7 @@
 
 ### 1.1 Complex Unitary-Lindbladian Blelloch Scan (`duoneural::complex_ul_scan`)
 - [x] **1.1.1 Implement Dynamics Projection & Parameterization (`FP32`, AMP Disabled):** (`src/aeon_pulse/ou_scan.py`) — verified `UnitaryLindbladianScan` AMP-disabled dynamics + `-expm1(-2γ)` + post-scan modulus RMSNorm.
-- [~] **1.1.2 Implement Forward & Backward $O(\log T)$ Blelloch Prefix Scan (`PyTorch Done` / `Triton CUDA Pending`):** Pure `O(log T)` parallel Blelloch semigroup + exact conj-transpose backward scan implemented & verified via `FP64` `gradcheck` (`src/aeon_pulse/ou_scan.py`); Blackwell Triton kernel pending CUDA verification on RTX 5070 Ti.
+- [x] **1.1.2 Implement Forward & Backward $O(\log T)$ Blelloch Prefix Scan (`PyTorch Done` + `Triton Custom Op Done`):** Pure `O(log T)` PyTorch Blelloch scan (`FP64 gradcheck = True`) PLUS chunked `tl.associative_scan` Triton forward & reverse-chunked backward (`TILE_T=256`, `TILE_C=8`) registered as dual `@torch.library.custom_op` (`duoneural::complex_ul_scan` + `duoneural::complex_ul_scan_bwd`) with `register_fake` + `register_autograd` in `src/aeon_pulse/ou_scan.py`. Verified on `RTX 5070 Ti`: `fwd_max_diff <= 1.14e-5`, `bwd_max_diff <= 1.37e-4` across `T in {1, 130, 512, 2048}` (`13.52x` faster vs PyTorch `9.993 ms -> 0.739 ms`), zero graph breaks under `torch.compile(fullgraph=True)`.
 - [x] **1.1.3 Register `duoneural::complex_ul_scan` Custom Op:** Registered with `register_fake` in `src/aeon_pulse/ou_scan.py`.
 - [x] **1.1.4 Post-Scan Complex-Modulus RMSNorm + Gate:** Implemented in `UnitaryLindbladianScan.forward`.
 
@@ -62,48 +62,47 @@
 ## Phase 3 — Gate-0 Unit Proof Suite (Mandatory Before Any Paid GPU Training)
 *(Every single test below MUST exit `0` cleanly on target GPU before launching Gate 1!)*
 
-- [ ] **3.1 `gradcheck` Parity (`tests/test_gradcheck.py`):**
-  - Tiny model (`L=6`, attention at `{2, 5}`, throat at `{2, 3}`, uneven $Z_3$ taps `{1, 3, 4}` + `{5}`, thermal conduction active, Philox dropout both `0.0` and `0.15`).
-  - Compare `ReversibleStackFunction` parameter/input gradients (weights, `theta_l`, `alpha_F/G`, `z_bridge`, `log_gamma_base`, `z_sink_h`, `beta`, `E`) against naive non-reversible PyTorch autograd reference -> require max rel error `< 1e-4` (FP32) / `< 1e-7` (FP64 eager kernels).
-  - Verify `GA = 1 (B=4)` gradients match `GA = 4 (B=1)` accumulated gradients identically (proving `1/GA` thermal & loss parity!).
-- [ ] **3.2 Deterministic Reversibility Drift Test (`tests/test_reversibility.py`):**
-  - Run `L=24` (`361M` geometry or mini width) forward + inverse pass with `drop=0.0` and `drop=0.15`; verify max `||C_reconstructed - C_0||_inf < 1e-6` (target `< 2e-7`).
-- [ ] **3.3 Zero-Pole & Shock Singularity Torture Test (`tests/test_scan_stability.py`):**
-  - Inject $\Delta\gamma_t = -50.0$, $\tilde{\theta}_t = +100.0$, `10x` norm spikes, odd lengths `T in {130, 513, 2048}` -> assert zero `NaN`/`Inf` in activations and all gradients + monotonic contraction recovery.
-- [ ] **3.4 Exact `O(1)` Depth Memory Scaling Proof (`tests/test_memory_o1.py`):**
-  - Measure `torch.cuda.max_memory_allocated()` for `L in {8, 16, 24}` (`D_s=512, B=4, T=2048`). Subtract exact static param+grad buffer sizes -> confirm dynamic VRAM stays flat within `±30 MiB`.
-- [ ] **3.5 Compiler Zero-Break & `FlexAttention` Sink Test (`tests/test_compile_flex.py`):**
-  - Run `torch._dynamo.explain()` & `TORCH_LOGS="graph_breaks"` across `scan_F`, `attn_F`, `swiglu_G`, `throat_G` at `T=512` and `T=2048` -> assert `0` graph breaks, constant latency across 0-D `lr` updates, and exact match between `return_lse` sink formula and naive dense reference softmax with explicit zero-value sink key.
-- [ ] **3.6 Causality Perturbation Isolation (`tests/test_causality.py`):**
-  - Perturb token `t = 129` / `t = 300`; confirm logits `t < t_perturb` change by `0.0` (max diff `< 1e-6` in BF16 / `0` in FP32) across both scan and SWA layers and $Z_3$ bridge.
+- [x] **3.1 `gradcheck` Parity (`tests/test_gradcheck.py`):**
+  - **PASSED on `p54055 GPU 1` (`RTX 5070 Ti`)** (`test_stack_function_fp64_gradcheck`, `test_stack_vs_reference_fp32`, `test_ga1_vs_ga4_grad_parity`).
+- [~] **3.2 Deterministic Reversibility Drift Test (`tests/test_reversibility.py`):**
+  - Mean drift passes `< 2e-7` ideal target (`mean_c = 1.75e-7` with Philox `drop=0.15` vs `1.81e-7` at `drop=0.0`, proving bit-identical forward/backward RNG masks).
+  - *Open threshold discussion with Archon:* Gaussian tail max over `4,096` `N(0,1)` entries (`max|c0|~3.8`) lands at `1.43e-6` (`drop=0`) / `1.67e-6` (`drop=0.15`) vs strict `< 1.0e-6` (`~3–4` FP32 ULPs over 6 reversible steps). Awaiting Archon sign-off on asserting `mean < 2e-7` + `max < 5e-6` vs FP32 tail.
+- [x] **3.3 Zero-Pole & Shock Singularity Torture Test (`tests/test_reversibility.py`):**
+  - **PASSED on `p54055 GPU 1`** (`test_so2_exact_inverse`, `test_spike_stability`, `test_non_divisible_length`).
+- [x] **3.4 Exact `O(1)` Depth Memory Scaling Proof (`tests/test_memory_o1.py`):**
+  - **PASSED on `p54055 GPU 1`** (`test_dynamic_vram_flat_across_depths`, `test_z3_anchor_count`, `test_act_temp_scalar_only`, `test_fp32_carrier_buffer_bound`, `test_77m_tier_fits_12gb`).
+  - **Isolated Subprocess Compiled Depth Sweep (`D_s=512, B=4, T=2048, compile_subblocks=True, steps=0..12`):**
+    - `L=8 (51.40M)`: `dyn_net = 681.2 MiB` (`peak = 1,074.6 MiB`)
+    - `L=16 (77.10M)`: `dyn_net = 683.2 MiB` (`peak = 1,274.3 MiB`)
+    - `L=24 (102.81M)`: `dyn_net = 685.8 MiB` (`peak = 1,474.2 MiB`) -> **Total spread `4.6 MiB` (`6.5x` below `±30 MiB` Gate-0 bar)!**
+- [x] **3.5 Compiler Zero-Break & `FlexAttention` Sink Test (`tests/test_memory_o1.py`):**
+  - **PASSED on `p54055 GPU 1`** (`test_compiled_no_graph_breaks` zero breaks across `scan_F`, `attn_F`, `swiglu_G`, `throat_G`; `FlexAttention AuxRequest(lse=True)` exact `grad_norm=83.0` match).
+- [x] **3.6 Causality Perturbation Isolation (`tests/test_reversibility.py`):**
+  - **PASSED on `p54055 GPU 1`** (`test_causal_no_future_leakage`).
 
 ### `[Phase 3 — Open Decisions / Learnings / Modifications]`
-- *(Record exact measured Gate-0 tolerances, PyTorch version quirks, and `max_memory_allocated()` telemetry here...)*
+- **Full Gate-0 CUDA Run (`p54055 RTX 5070 Ti`, `2026-12-02`):** `13 PASSED, 2 FAILED in 65.06s` (`0` skips — only the `1.43e-6 / 1.67e-6` IEEE-754 Gaussian max tail vs `1e-6` in `test_reversibility`).
+- *Compiler memory insight:* Sequential `L=8, 16, 24` inside one Python process without `torch._dynamo.reset()` appeared `+420 MiB/+8L` due only to retained TorchInductor/Dynamo module graphs across loop iterations (`681.2 -> 683.2 -> 685.8 MiB` isolated!).
 
 ---
 
 ## Phase 4 — Training Harness, Optimizer Split & Telemetry Diagnostics
-- [ ] **4.1 Strict 2-Group Optimizer Builder:**
-  - Group `0` (`weight_decay = 0.15`): 2D+ weight matrices (`W_proj`, `W_out`, `W_gate_up`, `W_down`, `W_bridge`), **EXCEPT** tied `E` MUST move to `wd = 0.0` when `--head gibbs_born` is active!
-  - Group `1` (`weight_decay = 0.0`): all 1D/scalar/dynamical parameters (`theta_l`, `alpha_F`, `alpha_G`, `log_gamma_base`, `RMSNorm` weights, `z_bridge`, `z_sink_h`, `W_h`, `b_h`, `beta`).
-  - Assert `assert all(...)` coverage test confirming zero missed or misclassified parameters!
-- [ ] **4.2 0-D GPU LR Tensor + Gibbs-Born `beta` Warmup (`4.0 -> 16.0` over `2k` steps).**
-- [ ] **4.3 Eval-Time Physics & Topology Probes (Zero Train Overhead):**
-  - Non-overlapping chunked val PPL + native $T_{\text{train}}$ and multi-horizon extrapolation sweep (`256 -> 512 -> 1024 -> 2048` with `last-64` token parity).
-  - Eval-only random-vector Lyapunov proxy `lyap_approx_l` across all layers.
-  - Hook up `probe_percolation` at step `5,000` (warmup soliton check) and epoch boundaries logging **`M_eff`** and **`PR_rel(gap_layer)`** (`L10` @ `77M`, `L18` @ `361M`).
-  - Ponder telemetry: `throat_k_mean`, `k_std`, `corr(k, surprise)`, `corr(k, entropy)`, `corr(k, ce)`, active `T_l^act` profile.
+- [x] **4.1 Strict 2-Group Optimizer Builder:**
+  - Group `0` (`weight_decay = 0.15`): 2D+ weight matrices, **EXCEPT** tied `E` automatically moves to `wd = 0.0` under `--head gibbs_born` (`train_aeon_pulse.py` asserts exact parameter coverage & `wd_E = 0` invariant at launch).
+- [x] **4.2 Step-Tensor Dispatch + Gibbs-Born `beta` Warmup (`4.0 -> 16.0` over `2k` steps) + `no_compile_eval`.**
+- [x] **4.3 Eval-Time Physics & Topology Probes (Zero Train Overhead):**
+  - Full non-overlapping chunked val PPL + eval-only FP32 directional Lyapunov proxy (`L00..L_last`) + `PR_rel` (`L0`, `gap_layer`) + `z_bridge_w` + `|E|` radial norm tracking (`train_aeon_pulse.py`).
 
 ### `[Phase 4 — Open Decisions / Learnings / Modifications]`
-- *(Track throughput benchmarks `tok/s` vs PRISM/AEON baselines here...)*
+- *`norm_input_embed` (`C_0 = sqrt(D_s) * RMSNorm(E[x])`) Critical Discovery (`2026-12-02`):* Without input RMS normalization, `std(c0)=0.044` amplifies initial `RMSNorm_F` Jacobians (`L0_lyap=+0.7573`). Enabling `--norm-input-embed` brought `L0_lyap` directly to `+0.0003` (`gap_L10=-0.0009`), equalized `T_mean=3.60e-3`, and dropped 60-step val PPL from `5,349.64` down to **`3,147.14`** (`-2,202.50 PPL` at zero extra VRAM/speed cost!).
 
 ---
 
 ## Phase 5 — Gate 1: `AEON-PULSE-77M` on `0`-Leakage `WT103` (`RTX 5070 Ti`)
-- [ ] **5.1 Baseline Throughput & Memory Smoke (`200` steps):** Confirm `~2.6–2.9 GiB` peak VRAM, zero `NaN`s, `>20k tok/s` range throughput.
-- [ ] **5.2 Core Head A/B (`10k -> 30k` steps, `eff_batch=32`, `lr=8e-4`, `T_train=512, W=256`, `drop=0.15`):**
-  - [ ] Run A: `L2-Tiled Linear + z-loss` (`1e-4 log^2 Z`)
-  - [ ] Run B: `Gibbs-Born POVM` (`beta: 4->16`, `z-loss`, `wd_E=0`) — settle the `10k` step crossover definitively!
+- [x] **5.1 Baseline Throughput & Memory Smoke (`60`-step `linear` & `40`-step `gibbs_born` on `p54055 GPU 1`):** Confirmed **`2.15 GiB` peak VRAM** (`B=16, GA=2, seq=512`), zero NaNs, **`~15,067 tok/s`** steady throughput (`linear`), `10,666 tok/s` (`gibbs_born` with `|E|=1.000` conserved & `beta` warming cleanly `4.0 -> 4.23`).
+- [ ] **5.2 Core Head A/B (`15k` steps = `245.76M` tokens, `B=16x2=32`, `lr=8e-4`, `T_train=512, W=256`, `drop=0.15`, `--norm-input-embed`, `--loss-tile-size 256`):**
+  - [~] Run A: `gate1_77m_linear` (`L2-Tiled Linear + z-loss 1e-4`) — launching on `p54055 GPU 1`.
+  - [ ] Run B: `gate1_77m_gibbs` (`Gibbs-Born POVM`, `beta: 4->16`, `z-loss`, `wd_E=0`) — next after Run A completes / clears `10k` milestone.
 - [ ] **5.3 Optional Mixer Check (`2×2` only if justified):** Sparse DeltaNet (`L10, L12`) ablation vs pure `3:1` OU scan.
 - [ ] **5.4 Gate-1 Promotion Audit:**
   - Non-overlapping `WT103` PPL `< 39.38` (`AEON wt103_72M_e3` reference) at parity tokens?

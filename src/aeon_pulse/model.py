@@ -26,6 +26,155 @@ def compute_thermo_loss(
     return lambda_thermo * cond + lambda_floor * floor_pen
 
 
+class _L2TiledHeadFn(torch.autograd.Function):
+    """Streaming C=128 L2-resident head preventing (BT, V) activation materialization."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        psi_raw: torch.Tensor,
+        embed_weight: torch.Tensor,
+        targets_flat: torch.Tensor,
+        beta: torch.Tensor,
+        head_type: str,
+        chunk_size: int,
+        z_loss_weight: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        BT, D_s = psi_raw.shape
+        total_ce = psi_raw.new_zeros((), dtype=torch.float32)
+        total_z = psi_raw.new_zeros((), dtype=torch.float32)
+        compute_dtype = (
+            torch.get_autocast_dtype(psi_raw.device.type)
+            if torch.is_autocast_enabled(psi_raw.device.type)
+            else embed_weight.dtype
+        )
+
+        with torch.no_grad():
+            if head_type == "linear":
+                e_compute = embed_weight.to(compute_dtype)
+            else:
+                e_compute = None
+                D_c = D_s // 2
+                psi_re, psi_im = psi_raw[:, :D_c].float(), psi_raw[:, D_c:].float()
+                inv_psi = torch.rsqrt((psi_re.pow(2) + psi_im.pow(2)).sum(dim=-1, keepdim=True) + 1e-8)
+                ph_re, ph_im = (psi_re * inv_psi).to(compute_dtype), (psi_im * inv_psi).to(compute_dtype)
+
+                e_re, e_im = embed_weight[:, :D_c].float(), embed_weight[:, D_c:].float()
+                inv_e = torch.rsqrt((e_re.pow(2) + e_im.pow(2)).sum(dim=-1, keepdim=True) + 1e-8)
+                eh_re, eh_im = (e_re * inv_e).to(compute_dtype), (e_im * inv_e).to(compute_dtype)
+                b_scale = beta.float()
+
+            for start in range(0, BT, chunk_size):
+                end = min(start + chunk_size, BT)
+                t_chunk = targets_flat[start:end]
+                if head_type == "linear":
+                    logits = F.linear(psi_raw[start:end].to(compute_dtype), e_compute).float()
+                else:
+                    dot_re = F.linear(ph_re[start:end], eh_re) + F.linear(ph_im[start:end], eh_im)
+                    dot_im = F.linear(ph_im[start:end], eh_re) - F.linear(ph_re[start:end], eh_im)
+                    logits = b_scale * (dot_re.float().pow(2) + dot_im.float().pow(2))
+
+                lse = torch.logsumexp(logits, dim=-1)
+                total_ce = total_ce + F.cross_entropy(logits, t_chunk, reduction="sum")
+                total_z = total_z + lse.pow(2).sum()
+
+        ce_mean = total_ce / BT
+        z_mean = z_loss_weight * (total_z / BT)
+        loss = ce_mean + z_mean
+
+        ctx.save_for_backward(psi_raw.detach(), embed_weight.detach(), targets_flat, beta.detach())
+        ctx.head_type = head_type
+        ctx.chunk_size = chunk_size
+        ctx.z_loss_weight = z_loss_weight
+        ctx.compute_dtype = compute_dtype
+        return loss, ce_mean.detach(), z_mean.detach()
+
+    @staticmethod
+    def backward(ctx, grad_loss, _grad_ce, _grad_z):
+        psi_raw, embed_weight, targets_flat, beta = ctx.saved_tensors
+        head_type = ctx.head_type
+        chunk_size = ctx.chunk_size
+        z_loss_weight = ctx.z_loss_weight
+        compute_dtype = ctx.compute_dtype
+        BT, D_s = psi_raw.shape
+        scale = grad_loss.float() / float(BT)
+
+        d_psi = torch.zeros_like(psi_raw)
+        d_embed = torch.zeros_like(embed_weight)
+        d_beta = torch.zeros_like(beta)
+
+        with torch.no_grad():
+            if head_type == "linear":
+                e_compute = embed_weight.to(compute_dtype)
+                for start in range(0, BT, chunk_size):
+                    end = min(start + chunk_size, BT)
+                    t_chunk = targets_flat[start:end]
+                    psi_c = psi_raw[start:end].to(compute_dtype)
+                    logits = F.linear(psi_c, e_compute).float()
+                    lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+                    probs = torch.exp(logits - lse)
+                    d_logits = probs * (1.0 + 2.0 * z_loss_weight * lse)
+                    d_logits[torch.arange(end - start, device=logits.device), t_chunk] -= 1.0
+                    d_logits = (d_logits * scale).to(compute_dtype)
+                    d_psi[start:end] = (d_logits @ e_compute).to(psi_raw.dtype)
+                    d_embed.add_((d_logits.T @ psi_c).to(embed_weight.dtype))
+            elif head_type == "gibbs_born":
+                D_c = D_s // 2
+                psi_re, psi_im = psi_raw[:, :D_c].float(), psi_raw[:, D_c:].float()
+                psi_sq = (psi_re.pow(2) + psi_im.pow(2)).sum(dim=-1, keepdim=True) + 1e-8
+                inv_psi = torch.rsqrt(psi_sq)
+                ph_re_f, ph_im_f = psi_re * inv_psi, psi_im * inv_psi
+                ph_re, ph_im = ph_re_f.to(compute_dtype), ph_im_f.to(compute_dtype)
+
+                e_re, e_im = embed_weight[:, :D_c].float(), embed_weight[:, D_c:].float()
+                e_sq = (e_re.pow(2) + e_im.pow(2)).sum(dim=-1, keepdim=True) + 1e-8
+                inv_e = torch.rsqrt(e_sq)
+                eh_re_f, eh_im_f = e_re * inv_e, e_im * inv_e
+                eh_re, eh_im = eh_re_f.to(compute_dtype), eh_im_f.to(compute_dtype)
+                b_scale = beta.float()
+
+                d_ph_re = torch.zeros_like(ph_re_f)
+                d_ph_im = torch.zeros_like(ph_im_f)
+                d_eh_re = torch.zeros_like(eh_re_f)
+                d_eh_im = torch.zeros_like(eh_im_f)
+                db_accum = beta.new_zeros((), dtype=torch.float32)
+
+                for start in range(0, BT, chunk_size):
+                    end = min(start + chunk_size, BT)
+                    t_chunk = targets_flat[start:end]
+                    dot_re = F.linear(ph_re[start:end], eh_re) + F.linear(ph_im[start:end], eh_im)
+                    dot_im = F.linear(ph_im[start:end], eh_re) - F.linear(ph_re[start:end], eh_im)
+                    dr_f, di_f = dot_re.float(), dot_im.float()
+                    ov_sq = dr_f.pow(2) + di_f.pow(2)
+                    logits = b_scale * ov_sq
+                    lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+                    probs = torch.exp(logits - lse)
+                    d_logits = probs * (1.0 + 2.0 * z_loss_weight * lse)
+                    d_logits[torch.arange(end - start, device=logits.device), t_chunk] -= 1.0
+                    d_logits = d_logits * scale  # (c, V) float32
+
+                    db_accum = db_accum + (d_logits * ov_sq).sum()
+                    g_re = (2.0 * b_scale * d_logits * dr_f).to(compute_dtype)
+                    g_im = (2.0 * b_scale * d_logits * di_f).to(compute_dtype)
+
+                    d_ph_re[start:end] = (g_re @ eh_re - g_im @ eh_im).float()
+                    d_ph_im[start:end] = (g_re @ eh_im + g_im @ eh_re).float()
+                    d_eh_re.add_((g_re.T @ ph_re[start:end] + g_im.T @ ph_im[start:end]).float())
+                    d_eh_im.add_((g_re.T @ ph_im[start:end] - g_im.T @ ph_re[start:end]).float())
+
+                # Unit-sphere tangent projection Jacobian: d(x / ||x||) = (d_x_hat - <d_x_hat, x_hat> x_hat) / ||x||
+                proj_p = (d_ph_re * ph_re_f + d_ph_im * ph_im_f).sum(dim=-1, keepdim=True)
+                d_psi[:, :D_c] = ((d_ph_re - proj_p * ph_re_f) * inv_psi).to(psi_raw.dtype)
+                d_psi[:, D_c:] = ((d_ph_im - proj_p * ph_im_f) * inv_psi).to(psi_raw.dtype)
+
+                proj_e = (d_eh_re * eh_re_f + d_eh_im * eh_im_f).sum(dim=-1, keepdim=True)
+                d_embed[:, :D_c] = ((d_eh_re - proj_e * eh_re_f) * inv_e).to(embed_weight.dtype)
+                d_embed[:, D_c:] = ((d_eh_im - proj_e * eh_im_f) * inv_e).to(embed_weight.dtype)
+                d_beta = db_accum.to(beta.dtype)
+
+        return d_psi, d_embed, None, d_beta, None, None, None
+
+
 def l2_tiled_head_loss(
     psi_raw: torch.Tensor,
     embed_weight: torch.Tensor,
@@ -35,55 +184,11 @@ def l2_tiled_head_loss(
     chunk_size: int = 128,
     z_loss_weight: float = 1e-4,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """L2-cache-friendly tiled CE + z-loss for tied Linear or Gibbs-Born POVM heads.
-
-    Maintains bounded (C, V) intermediates (24 MiB @ C=128, V=49152 BF16) rather than
-    materializing (B*T, V) logits across the full context.
-    """
-    BT, D_s = psi_raw.shape
-    targets_flat = targets.reshape(-1)
-    assert targets_flat.shape[0] == BT
-
-    total_ce = psi_raw.new_zeros((), dtype=torch.float32)
-    total_z = psi_raw.new_zeros((), dtype=torch.float32)
-
-    if head_type == "gibbs_born":
-        D_c = D_s // 2
-        psi_re, psi_im = psi_raw[:, :D_c], psi_raw[:, D_c:]
-        psi_norm = torch.sqrt(psi_re.pow(2) + psi_im.pow(2) + 1e-8)
-        # Complex unit vector normalization in C^{D_c}
-        inv_psi = 1.0 / torch.sqrt((psi_re.pow(2) + psi_im.pow(2)).sum(dim=-1, keepdim=True) + 1e-8)
-        ph_re, ph_im = psi_re * inv_psi, psi_im * inv_psi
-
-        e_re, e_im = embed_weight[:, :D_c], embed_weight[:, D_c:]
-        inv_e = 1.0 / torch.sqrt((e_re.pow(2) + e_im.pow(2)).sum(dim=-1, keepdim=True) + 1e-8)
-        eh_re, eh_im = e_re * inv_e, e_im * inv_e
-        b_scale = beta.float() if beta is not None else psi_raw.new_tensor(16.0, dtype=torch.float32)
-
-    for start in range(0, BT, chunk_size):
-        end = min(start + chunk_size, BT)
-        t_chunk = targets_flat[start:end]
-
-        if head_type == "linear":
-            logits = F.linear(psi_raw[start:end], embed_weight).float()
-        elif head_type == "gibbs_born":
-            # |<e_hat | psi_hat>_C|^2 = (e_re.p_re + e_im.p_im)^2 + (e_re.p_im - e_im.p_re)^2
-            dot_re = F.linear(ph_re[start:end], eh_re) + F.linear(ph_im[start:end], eh_im)
-            dot_im = F.linear(ph_im[start:end], eh_re) - F.linear(ph_re[start:end], eh_im)
-            overlap_sq = (dot_re.pow(2) + dot_im.pow(2)).float()
-            logits = b_scale * overlap_sq
-        else:
-            raise ValueError(f"Unknown head_type={head_type!r}")
-
-        lse = torch.logsumexp(logits, dim=-1)
-        ce_chunk = F.cross_entropy(logits, t_chunk, reduction="sum")
-        z_chunk = lse.pow(2).sum()
-        total_ce = total_ce + ce_chunk
-        total_z = total_z + z_chunk
-
-    ce_mean = total_ce / BT
-    z_mean = z_loss_weight * (total_z / BT)
-    return ce_mean + z_mean, ce_mean.detach(), z_mean.detach()
+    """L2-cache-friendly streaming tiled CE + z-loss (max 24 MiB @ C=128, V=49152 BF16)."""
+    b = beta if beta is not None else psi_raw.new_tensor(16.0, dtype=torch.float32)
+    return _L2TiledHeadFn.apply(
+        psi_raw, embed_weight, targets.reshape(-1), b, head_type, chunk_size, z_loss_weight
+    )
 
 
 class AEONPulse(nn.Module):

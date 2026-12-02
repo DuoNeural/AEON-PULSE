@@ -5,10 +5,12 @@ recomputation under torch.compile(fullgraph=True) without reading or mutating
 PyTorch's global RNG state.
 """
 
+from typing import Union
+
 import torch
 
 
-def _philox_round(c0: torch.Tensor, c1: torch.Tensor, k0: int, k1: int):
+def _philox_round(c0: torch.Tensor, c1: torch.Tensor, k0: Union[int, torch.Tensor], k1: Union[int, torch.Tensor]):
     """Lightweight 2x32 counter-based bijective permutation step in int64/uint32 domain."""
     m0 = 0xD2511F53
     hi = ((c0 * m0) >> 32) & 0xFFFFFFFF
@@ -21,8 +23,8 @@ def _philox_round(c0: torch.Tensor, c1: torch.Tensor, k0: int, k1: int):
 def stateless_uniform_mask(
     shape: tuple[int, ...],
     p: float,
-    step_idx: int,
-    layer_idx: int,
+    step_idx: Union[int, torch.Tensor],
+    layer_idx: Union[int, torch.Tensor],
     subblock_id: int,
     iter_idx: int,
     device: torch.device,
@@ -34,11 +36,14 @@ def stateless_uniform_mask(
 
     idx = torch.arange(numel, device=device, dtype=torch.int64)
     c0 = idx & 0xFFFFFFFF
-    c1 = ((step_idx & 0xFFFF) << 16) | ((layer_idx & 0xFF) << 8) | ((subblock_id & 0xF) << 4) | (iter_idx & 0xF)
-    c1_t = torch.full_like(c0, c1)
+    step_t = step_idx.to(device=device, dtype=torch.int64) if isinstance(step_idx, torch.Tensor) else torch.tensor(step_idx, device=device, dtype=torch.int64)
+    layer_t = layer_idx.to(device=device, dtype=torch.int64) if isinstance(layer_idx, torch.Tensor) else torch.tensor(layer_idx, device=device, dtype=torch.int64)
 
-    k0 = 0x9E3779B9 ^ (step_idx * 0x85EBCA6B)
-    k1 = 0xBB67AE85 ^ ((layer_idx * 31 + subblock_id * 7 + iter_idx) * 0xC2B2AE35)
+    c1 = ((step_t & 0xFFFF) << 16) | ((layer_t & 0xFF) << 8) | ((subblock_id & 0xF) << 4) | (iter_idx & 0xF)
+    c1_t = c1.expand_as(c0).contiguous()
+
+    k0 = 0x9E3779B9 ^ (step_t * 0x85EBCA6B)
+    k1 = 0xBB67AE85 ^ ((layer_t * 31 + subblock_id * 7 + iter_idx) * 0xC2B2AE35)
 
     for r in range(4):
         c0, c1_t = _philox_round(c0, c1_t, (k0 + r * 0x9E3779B9) & 0xFFFFFFFF, (k1 + r * 0xBB67AE85) & 0xFFFFFFFF)
@@ -51,8 +56,8 @@ def philox_dropout(
     x: torch.Tensor,
     p: float,
     training: bool,
-    step_idx: int,
-    layer_idx: int,
+    step_idx: Union[int, torch.Tensor],
+    layer_idx: Union[int, torch.Tensor],
     subblock_id: int,
     iter_idx: int = 0,
 ) -> torch.Tensor:
