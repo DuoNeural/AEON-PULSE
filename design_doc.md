@@ -283,9 +283,99 @@ Never wrap `ReversibleStackFunction` inside a single outer `torch.compile(fullgr
 
 ---
 
-## 13. Appendix A: Topology & Lyapunov Diagnostic Spec *(Archon Review Hook)*
+## 13. Appendix A: VANTA Topology Laws & Integration Guidance
 
-> *Reserved for Archon's full VANTA / Wave-176 / Wave-177 appendix specification:*
-> - **Random-Vector Finite-Difference Lyapunov Proxy (Eval-Only, Zero Train Overhead):**
->   Compute $\lambda_{\text{approx}, l} = \log\!\big(\|J_l v\|_2 / \|v\|_2\big)$ for a random unit test vector $v$ at evaluation checkpoints (soliton threshold: $\lambda_{\min, l} < -0.15$ coupled with $\text{PR}_{\text{rel}, l} < 0.15$).
-> - **Epochal Percolation (`M_eff`) & `gap_layer` Sweep:** Automated invocation of `probe_percolation` at step `5,000` (warmup check) and every epoch boundary, tracking `{L00, L01}` anchor stability, centered throat dynamics, and `gap_layer` (`L10` / `L18`) health.
+*Author: Archon (DuoNeural Lab Director, Dec 02 2026) — merged & fact-checked with Aura (`v2.1`)*
+
+This appendix documents the empirical laws discovered from `VANTA` / `RMSN` and `AEON` experiments that directly constrain and validate `AEON-PULSE` architecture choices. Every law cited below is backed by confirmed run telemetry; Wave numbers correspond to DuoNeural's internal discovery log.
+
+---
+
+### A.1 Crystal Structural Weak Point (Wave-177 ✅ Confirmed & Refined)
+
+**Law:** For any architecture with depth $L$ and $n_{\text{terminal}} \ge 4$ terminal soliton layers, structural nucleation for crystal formation (or annealing melt) occurs at:
+$$\text{gap\_layer} = L - n_{\text{terminal}} - 2 \qquad (n_{\text{terminal}} \approx 4 \text{ for } L \ge 20)$$
+
+| Architecture | $L$ | Predicted `gap_layer` | Observed Nucleation | Confirmed |
+| :--- | :--- | :--- | :--- | :--- |
+| `VANTA` (thermal separation) | `24` | `24 - 4 - 2 = L18` | `L18` (thermal separation site) | ✅ |
+| `AEON` (crystal annealing) | `20` | `20 - 4 - 2 = L14` | `L14` (melt nucleation, `e2`) | ✅ |
+| `AEON` (`L = 24`, predicted) | `24` | `24 - 4 - 2 = L18` | Predicted `L18` (untested) | PREDICT |
+
+- **Placement in `AEON-PULSE`:** `77M (L=16)` $\Rightarrow$ `L10` (adjacent to `[L06, L10)` throat edge); `361M (L=24)` $\Rightarrow$ `L18` (4 layers post-`[L09, L14)` throat).
+- **Operational Guidance:** Log `PR_rel(gap_layer)` after step `5,000` and at every epoch checkpoint. `PR_rel(gap_layer) < 0.15` in the first `20%` of training indicates temperature miscalibration (`lr` too hot $\Rightarrow$ lower `lr`). On `361M (L=24)`, the `T_l^act` active-innovation thermostat protects `L18`.
+- **Shadow Throat Decision:** Kept strictly as `--shadow-throat-gap` (ablation-only for Gate 2 if `L18` locks prematurely), preserving centered symmetric `[6, 10)` Goldilocks throat geometry in `L=16`.
+
+### A.2 Input Anchor Survival (Wave-176 ✅ Confirmed)
+
+**Law:** The initial two layers `{L00, L01}` act as thermodynamically protected superfluid input anchors regardless of training temperature; positive-Lyapunov crystallization initiates at `L02+` in `VANTA` (`L=20, lr=5e-4`: `PR(L0)=0.428, PR(L1)=0.275`; `L=24, lr=4e-4`: `PR(L0)=0.463, PR(L1)=0.241`), while in `AEON-PULSE` depth-scaled output init $\sigma = 0.02/\sqrt{2L}$ plus $\theta_0 = \pi/4$ reversible coupling protect `L00`–`L01` from backward snap.
+
+### A.3 Lyapunov Diagnostic Spec (Operational Eval-Time Standard)
+
+Compute layerwise finite-difference / JVP Lyapunov proxy at eval checkpoints (zero training overhead), wrapping dual carriers `x = (C_l, P_l)` cleanly:
+
+```python
+@torch.no_grad()
+def lyap_diagnostic(model, c0, p0, n_vecs=1):
+    model.eval()
+    c, p = c0, p0
+    vc = F.normalize(torch.randn_like(c), dim=-1)
+    vp = F.normalize(torch.randn_like(p), dim=-1)
+    lyap_per_layer = []
+    for l, layer in enumerate(model.layers):
+        def step_fn(ci, pi):
+            return layer.forward_pair(ci, pi)
+        (c_next, p_next), (jvc, jvp) = torch.autograd.functional.jvp(step_fn, (c, p), (vc, vp))
+        in_norm = torch.sqrt(vc.pow(2).sum(-1) + vp.pow(2).sum(-1)).clamp_min(1e-8)
+        out_norm = torch.sqrt(jvc.pow(2).sum(-1) + jvp.pow(2).sum(-1)).clamp_min(1e-8)
+        lyap_per_layer.append(torch.log(out_norm / in_norm).mean().item())
+        vc, vp = jvc / out_norm.unsqueeze(-1), jvp / out_norm.unsqueeze(-1)
+        c, p = c_next, p_next
+    return lyap_per_layer
+```
+
+| Law / Regime | Signal | Required Action |
+| :--- | :--- | :--- |
+| **Terminal Stability** | `lyap_min` at `L_last` at best val ckpt | Confirm healthy gradient topology ✓ |
+| **Positive Lyapunov Catastrophe** | `lyap_max > 0.0` at any layer (especially `L00`) | **STOP**; `lr` exceeds $lr_{\text{crit}}(L)$ (`+25 PPL` L20 penalty) |
+| **Early Crystal Lock** | Best val ckpt plateaus at `< 25%` steps | Temperature too hot; restart at lower `lr` |
+| **Crystal Structural Weak Point** | `PR_rel(gap_layer) < 0.15` post-warmup | Reduce `lr` (`gap_layer` nucleating soliton) |
+| **Input Anchor Survival** | `PR_rel(L00, L01) > 0.15` | Expected invariant (flag if violated) |
+
+### A.4 Depth-Temperature Law (Cross-Architecture Confirmed)
+
+Deeper networks require proportionally lower peak learning rates (`~ -1e-4` per `+4` layers in `VANTA`, `~ -0.3e-3` in `AEON`):
+
+| Architecture | Depth $L$ | Calibrated `lr*` | Critical Snap Boundary `lr_crit` |
+| :--- | :--- | :--- | :--- |
+| `VANTA` | `16` | `5.0e-4` | `~7.0e-4` |
+| `VANTA` | `20` | `4.0e-4` | `~4.5e-4` |
+| `VANTA` | `24` | `3.0e-4 – 3.5e-4` | `~3.5e-4` |
+| `AEON` | `16` | `1.25e-3` (`WT103`) | `~1.5e-3` |
+| `AEON` | `20` | `7.5e-4` (post-warmup cooled run survived) | `~7.125e-4` during warmup (`wt103_84M_L20_mid` crossed `+0.018` at `step=750`, `0.75 * 9.5e-4`) |
+
+- **Gate Calibration:** `77M (L=16)` keeps `lr = 8.0e-4`. For `361M (L=24)`, start **Gate 2 at `lr = 5.0e-4`** (`warmup = 1,500`, optional parallel seed at `6.0e-4`), dropping by `0.5e-4` immediately if `L00` Lyapunov approaches zero during warmup.
+
+### A.5 Horizon Scaling Law 2D (Wave-178 ✅ Verified Trajectory)
+
+Both `T_train` (context horizon learned) and `W` (attention capacity window) scale perplexity, requiring **`W >= T_train`** to prevent attention window saturation:
+
+| Config | `T_train` | `W` | Native Val PPL | `T = 2048` (`last-64`) | Extrapolation Behavior |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `AEON v3.5/v4.0/v4.1` (`N=3`) | `512` | `512` | `101.92 ± 1.84` | `95.20 ± 2.31` | Saturated past `W=512` |
+| `AEON v4.2` (`seed=42`) | `1024` | `512` | `96.84` (`@T=1024`) | `97.84` | **Saturates** past `W=512` (`T=1024=97.84 -> T=2048=97.84`) |
+| `AEON v4.3` (`seed=43`) | `1024` | `1024` | **`94.69`** (`@T=1024`) | **`91.55`** | **MONOTONIC (`-6.18% @ 8×`!)** |
+
+- **Interpretation Note:** `AEON-PULSE-77M` (`T_train=512, W=256`) will saturate beyond `T=256–512` by design (valid for fast architecture A/B comparison, **not** an exhaustion of `AEON-PULSE` context scaling); `361M` (`W=1024–2048, T_train=2048`) unlocks full monotonic scaling.
+
+### A.6 $M_{\text{eff}} = 0$ Superfluid Target & Crystal Annealing Law
+
+Optimal-temperature runs naturally preserve $M_{\text{eff}} = 0$, while hot/crystal-locked runs recover along an outward melt cascade from `gap_layer` (`~0.07–0.09 PR_rel / epoch` on adjacent layers), verified live on `AEON wt103_84M_L20`:
+- `e1 (10k, lr=7.5e-4)`: All-crystal `M_eff = 1` (`[0..19]`), `48.90` eval / `48.94` probe.
+- `e2 (20k, lr=6.5e-4)`: Internal melt nucleated at **`L14 = gap_layer`** (`0.224 → 0.377`), splitting into `M_eff = 2` (`43.09`).
+- `e3 (30k, lr=6.0e-4)`: Outward spread into **`L12 = 0.319`** & `L15 = 0.298` (`41.12`).
+- `e4 (40k, lr=6.0e-4)`: **`L12 = 0.3822` crossed `0.35` threshold** alongside `L14 = 0.5281` $\Rightarrow$ `M_eff = 3` (`[0..11] + [13] + [15..19]`, `L15 = 0.3205`), **`40.11` eval / `40.14` probe**, **`32.86 @ T=2048` (`-0.26%`)**!
+
+### A.7 Metric Hygiene: `CFRAC` vs. SVD `PR_rel`
+
+Do **not** conflate VANTA/AEON `train.log` `CFRAC` (fraction of contractive directions along random JVP perturbations, $> 0.15$ whenever a layer contributes non-trivially) with spectral percolation `PR_rel` (SVD effective rank normalized by $D_s$ computed by `aeon_probe.py` / `probe_percolation_sheaf.py`, where `< 0.15` = rigid soliton and `>= 0.35` = fully melted). Always use `probe_percolation` / `aeon_probe.py` for canonical `M_eff` reporting!

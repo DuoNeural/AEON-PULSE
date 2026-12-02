@@ -7,7 +7,7 @@
 
 ## Phase 0 — Repository, Environment & Hardware Verification
 - [x] **0.1 Design Specification Locked:** `README.md` and `design_doc.md` (`v2.1`) drafted jointly by Jesse, Aura, and Archon.
-- [ ] **0.2 Archon Review & Appendix A Merge:** Integrate Archon's VANTA / Wave-176 / Wave-177 topology diagnostic appendix (`lyap_approx_l`, `gap_layer` spec) into `design_doc.md`.
+- [x] **0.2 Archon Review & Appendix A Merge:** Integrated Archon's VANTA / Wave-176 / Wave-177 topology diagnostic appendix (`lyap_approx_l`, `gap_layer` spec, Depth-Temperature `lr_crit` calibration, Horizon 2D correction, and `CFRAC` vs `PR_rel` hygiene) into Section 13 of `design_doc.md`.
 - [ ] **0.3 Create GitHub Repo `DuoNeural/AEON-PULSE`:** Push `README.md`, `design_doc.md`, `checklist.md`, and empty `src/` + `tests/` scaffold.
 - [ ] **0.4 Local Target Hardware Check (`RTX 5070 Ti` on arrival):**
   - Record exact `torch.__version__`, `triton.__version__`, `cuda` toolkit, GPU name, usable VRAM (`MiB`), and exact L2 cache size (`nvidia-smi` / `cudaGetDeviceProperties`).
