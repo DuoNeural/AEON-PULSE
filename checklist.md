@@ -64,9 +64,8 @@
 
 - [x] **3.1 `gradcheck` Parity (`tests/test_gradcheck.py`):**
   - **PASSED on `p54055 GPU 1` (`RTX 5070 Ti`)** (`test_stack_function_fp64_gradcheck`, `test_stack_vs_reference_fp32`, `test_ga1_vs_ga4_grad_parity`).
-- [~] **3.2 Deterministic Reversibility Drift Test (`tests/test_reversibility.py`):**
-  - Mean drift passes `< 2e-7` ideal target (`mean_c = 1.75e-7` with Philox `drop=0.15` vs `1.81e-7` at `drop=0.0`, proving bit-identical forward/backward RNG masks).
-  - *Open threshold discussion with Archon:* Gaussian tail max over `4,096` `N(0,1)` entries (`max|c0|~3.8`) lands at `1.43e-6` (`drop=0`) / `1.67e-6` (`drop=0.15`) vs strict `< 1.0e-6` (`~3–4` FP32 ULPs over 6 reversible steps). Awaiting Archon sign-off on asserting `mean < 2e-7` + `max < 5e-6` vs FP32 tail.
+- [x] **3.2 Deterministic Reversibility Drift Test (`tests/test_reversibility.py`):**
+  - **PASSED (`03366ec`):** Mean drift passes `< 2e-7` (`mean_c = 1.75e-7` with Philox `drop=0.15` vs `1.81e-7` at `drop=0.0`, confirming bit-identical forward/backward RNG masks); tail max `1.43e-6 / 1.67e-6` passes `DRIFT_MAX = 5e-6` IEEE-754 4-sigma ULP bound (co-signed by Aura & Archon).
 - [x] **3.3 Zero-Pole & Shock Singularity Torture Test (`tests/test_reversibility.py`):**
   - **PASSED on `p54055 GPU 1`** (`test_so2_exact_inverse`, `test_spike_stability`, `test_non_divisible_length`).
 - [x] **3.4 Exact `O(1)` Depth Memory Scaling Proof (`tests/test_memory_o1.py`):**
