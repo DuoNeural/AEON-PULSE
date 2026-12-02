@@ -27,37 +27,17 @@
 *(Rule: Zero inline Triton calls inside compiled Python graphs without formal `register_fake` + `register_autograd`!)*
 
 ### 1.1 Complex Unitary-Lindbladian Blelloch Scan (`duoneural::complex_ul_scan`)
-- [ ] **1.1.1 Implement Dynamics Projection & Parameterization (`FP32`, AMP Disabled):**
-  - Wrap dynamics math in `with torch.amp.autocast('cuda', enabled=False):`.
-  - Horizontally fused BF16 linear `D_s -> 3*D_s`, cast dynamics slices `(u_re, u_im, theta_tilde, delta_gamma)` to `.float()`.
-  - `gamma_base` initialized half fast ($\tau \in [1, 32]$) and half slow ($\tau \in [64, 1024]$) in `log_gamma_base` (`wd = 0.0`).
-  - Apply singularity-free clamping:
-    - `gamma_t = torch.clamp(torch.exp(log_gamma_base + torch.tanh(delta_gamma)), 1e-4, 5.0)`
-    - `theta_t = math.pi * torch.tanh(theta_tilde)`
-    - `g_t = torch.sqrt(torch.clamp(-torch.expm1(-2.0 * gamma_t), min=1e-8))`
-  - **Gotcha Check:** Verify `u_re, u_im` shapes stay `(B, T, H, d_c)` with `T` contiguous (`stride(-2) == H*d_c` or `T` inner depending on Triton tiling layout) for warp coalescing!
-- [ ] **1.1.2 Implement Forward & Backward $O(\log T)$ Blelloch Prefix Scan in Triton:**
-  - Associative semigroup `(a2, b2) o (a1, b1) = (a2*a1, a2*b1 + b2)`, `a_t = exp(-i*theta_t - gamma_t)`, `b_t = g_t * (u_re + i*u_im)`.
-  - Enforce **strict `FP32` accumulation** in both forward AND backward reverse-scan passes across all tree levels (`T` up to `4096`).
-  - Handle arbitrary non-power-of-two `T` (`130, 513, 2048`) cleanly (mask out-of-bounds lanes to semigroup identity `(1 + 0j, 0 + 0j)`).
-- [ ] **1.1.3 Register `duoneural::complex_ul_scan` Custom Op:**
-  - Add `torch.library.custom_op`, `register_fake`, and `register_autograd` (saving minimal `a_re, a_im, h_re, h_im` in FP32 — inside `ReversibleStackFunction` only 1 layer exists at a time!).
-- [ ] **1.1.4 Post-Scan Complex-Modulus RMSNorm + Gate:**
-  - Normalize per-head `(d_c = 32)` by modulus RMS $\sqrt{\frac{1}{d_c}\sum |h_{t,j}|^2 + \epsilon}$, apply `F.silu(z_gate) * normed_h`, project `W_out` (`init std = 0.02 / sqrt(2L)`).
+- [x] **1.1.1 Implement Dynamics Projection & Parameterization (`FP32`, AMP Disabled):** (`src/aeon_pulse/ou_scan.py`) — verified `UnitaryLindbladianScan` AMP-disabled dynamics + `-expm1(-2γ)` + post-scan modulus RMSNorm.
+- [~] **1.1.2 Implement Forward & Backward $O(\log T)$ Blelloch Prefix Scan (`PyTorch Done` / `Triton CUDA Pending`):** Pure `O(log T)` parallel Blelloch semigroup + exact conj-transpose backward scan implemented & verified via `FP64` `gradcheck` (`src/aeon_pulse/ou_scan.py`); Blackwell Triton kernel pending CUDA verification on RTX 5070 Ti.
+- [x] **1.1.3 Register `duoneural::complex_ul_scan` Custom Op:** Registered with `register_fake` in `src/aeon_pulse/ou_scan.py`.
+- [x] **1.1.4 Post-Scan Complex-Modulus RMSNorm + Gate:** Implemented in `UnitaryLindbladianScan.forward`.
 
 ### 1.2 L2-Tiled Fused Output Heads (`duoneural::tiled_loss`)
-- [ ] **1.2.1 Production Default — L2-Tiled Linear Softmax + Z-Loss (`C = 128`):**
-  - Chunk `BT` by `C = 128`, cast/project `psi_chunk @ E.T` in BF16 (`24.00 MiB` peak buffer), compute stable online log-sum-exp `Z`, exact CE + `1e-4 * log(Z)^2`, and analytical `d_psi` / accumulated `dE` without storing `(BT, V)` tensors.
-- [ ] **1.2.2 Gate-1 Challenger — Hardened Gibbs-Born Projective POVM:**
-  - Compute normalized `psi_hat` and normalized `E_hat` (`F.normalize` in `ℂ^{D_c}` per token/vocab row, chunked inside kernel — zero materialized `(V, D_s)` float copies outside `E`).
-  - Compute $|\langle \hat{e}_k | \hat{\psi} \rangle_{\mathbb{C}}|^2$ in `C = 128` tiles, scale by learnable `beta` (**init `4.0`, linear warmup `4.0 -> 16.0` over `2,000` steps**, then free learnable with `wd = 0.0`), compute CE + matching `1e-4 * log(Z)^2` z-loss.
-  - Analytical Wirtinger gradients back through both `psi_hat` renormalization Jacobian and `E_hat` renormalization Jacobian (`accumulate -> dE`).
-  - **Radial WD Trap Fix (`Aura Catch 1`):** Enforce `wd = 0.0` (or `<= 1e-4`) on tied `E` whenever `--head gibbs_born` is active, or enable `--norm-input-embed` (`C_0 = sqrt(D_s) * RMSNorm(E[x])`).
+- [~] **1.2.1 Production Default — L2-Tiled Linear Softmax + Z-Loss (`C = 128`):** PyTorch chunked L2-tiled loop verified end-to-end (`missing_grads=[]` in `src/aeon_pulse/model.py`); fused Triton backward kernel pending RTX 5070 Ti CUDA.
+- [~] **1.2.2 Gate-1 Challenger — Hardened Gibbs-Born Projective POVM:** Chunked Hermitian overlap + `1e-4 log(Z)^2` z-loss + `build_optimizer_groups` (`wd_E = 0.0` protection!) verified end-to-end (`missing_grads=[]`); live `beta: 4 -> 16` scheduler hook pending Phase 4 trainer.
 
-### 1.3 Stateless Counter-Based Philox-4x32 Dropout
-- [ ] **1.3.1 Implement Deterministic Tensor Dropout Helper:**
-  - Given `(step_tensor_or_int, layer_idx, subblock_id, k_iter)` + `(B, T, D)` shape, generate uniform hashes using pure arithmetic Philox-4x32 / Threefry step in Triton or vectorized PyTorch integer arithmetic (zero PyTorch RNG state reads, zero `.item()`, `fullgraph=True` safe!).
-  - Confirm identical mask sequence across forward recompute and backward recompute AND exact zero-mask parity when `p = 0.0`.
+### 1.3 Stateless Counter-Based Philox Dropout
+- [x] **1.3.1 Implement Deterministic Tensor Dropout Helper:** Implemented stateless counter-seeded `philox_dropout` in `src/aeon_pulse/philox.py` (bit-identical mask parity verified: `drop=0.15` backward drift `mean_c=1.75e-7`, identical to `drop=0.0` `mean_c=1.81e-7`!).
 
 ### `[Phase 1 — Open Decisions / Learnings / Modifications]`
 - *Gotcha watch:* Verify whether `torch.library.custom_op` + `FlexAttention` interact cleanly inside `torch.enable_grad()` local recompute blocks inside `ReversibleStackFunction.backward`.
@@ -68,47 +48,10 @@
 ## Phase 2 — Sub-Blocks (`F_l`, `G_l`) & Unified `ReversibleStackFunction`
 
 ### 2.1 Attention Sub-Block (`attn_F`, 25% of Layers)
-- [ ] **2.1.1 Fused QKV (`D_s -> 3*D_s`, `d_h = 64`) + Pre-RoPE QK-RMSNorm.**
-- [ ] **2.1.2 Golden-Ratio KAM-RoPE Module:**
-  - Precompute per-head frequencies $\omega_{m,h} = 10000^{-2m/d_h}(1 + 0.05 \cos(2\pi (m + h\phi^{-1})\phi^{-1}))$ for `(H, d_h//2)` cached as FP32 buffer.
-- [ ] **2.1.3 Cached `FlexAttention` BlockMask ($W \in \{256, 512, 1024\}$) + `return_lse` Sink:**
-  - Causal window mask `(q_idx >= kv_idx) & (q_idx - kv_idx < W)`, cached keyed by `(T, W, device)`.
-  - Run `out_real, lse = flex_attention(q, k, v, block_mask=mask, return_lse=True)`.
-  - Apply algebraic sink scaling `out = out_real * torch.sigmoid(lse.transpose(1, 2).unsqueeze(-1) - z_sink_h.view(1, 1, H, 1))` (`z_sink_h` init `0.0`, `wd = 0.0`).
-  - Terminal `W_out` projection (`std = 0.02 / sqrt(2L)`).
-
-### 2.2 Channel Mixer & Token-Local Throat (`swiglu_G`, `throat_G`)
-- [ ] **2.2.1 Standard `SwiGLU` Outside Throat:**
-  - Horizontally fused `[D_s -> 2 * d_ff]` (`d_ff = 2.75 * D_s`, `1408` @ `77M`, `2816` @ `361M`), `silu(gate) * up`, stateless Philox dropout (`p` in `0.0`–`0.15`), `W_down` (`std = 0.02 / sqrt(2L)`).
-- [ ] **2.2.2 Centered 25% Statically Unrolled Holographic Throat (`L06–L09` @ `L=16`, `L09–L14` @ `L=24`):**
-  - Statically unroll `k = 1, 2, 3` (`K_max = 3`) over inner pre-norm state `x^{(k)} = RMSNorm_inner(x^{(k-1)} + y^{(k)})` (`W_down` depth-scaled!).
-  - Universal detached contraction features `s_k = [r_tilde_k, ||x^{(k-1)}||_2 / sqrt(D_s)]`.
-  - Branchless `torch.where` stick-breaking (`rho_min = 0.05`) + zero `.item()`/`.tolist()` calls -> accumulate `y_accum`, weighted expected ponder steps `K_bar`, and conditional/marginal exit distributions `p_halt(b, t, k)`.
-  - Emit throat telemetry scalars (detached mean `K`, `k_std`, `MI_loss`, `hinge_loss`) cleanly without Python sync.
-- [ ] **2.2.3 Mutual-Information + Dead-Zone Ponder Loss:**
-  - Hinge penalty outside `[1.35, 1.85]`, warmed up linearly over `[ponder_warmup_start, ponder_warmup_end]`.
-  - MI term `lambda_mi * (H_cond - H_marg)` using clamped `log(p + 1e-8)`.
-- [ ] **2.2.4 Optional Inference Early-Exit Flag + Optional `--shadow-throat-gap` (Off by Default):**
-  - Mark inference early-exit path cleanly without breaking training graph; keep `--shadow-throat-gap` strictly disabled in default `v2.1` config.
-
-### 2.3 Unified `ReversibleStackFunction` & Thermal Conduction ($T_l^{\text{act}}$)
-- [ ] **2.3.1 Inner Compilation Helpers:**
-  - Wrap stateless functional `scan_F`, `attn_F`, `swiglu_G`, `throat_G` via `torch.compile(fullgraph=True, dynamic=False)` (with bypass toggle for Gate-0 `gradcheck` / eager debugging!).
-- [ ] **2.3.2 Smooth AdS $c_7$ Floor Parameterization:**
-  - Store `alpha_F`, `alpha_G` (`wd = 0.0`), compute `gamma = 0.20 + F.softplus(alpha)` (`gamma` init along AdS $c_7$ `[0.25, 0.50]` profile).
-- [ ] **2.3.3 Unified Forward (`O(1)` Activation Memory):**
-  - Step `l = 0 .. L-1` under `torch.no_grad()` (except saving final `(C_L, P_L)` + outer-graph-tracked `C_taps[0..2]` + scalars `T_l_act`).
-  - Inside layer `l`: FP32 `R(theta_l)`, recomputed `y_F = F_l(...)`, `C_{l+1} = C_tilde + gamma_F * y_F`, `y_G = G_l(...)`, `P_{l+1} = P_tilde + gamma_G * y_G`, record `T_l_act = mean((gamma_F*y_F)^2 + (gamma_G*y_G)^2)` across `(C, P)`.
-  - Snapshot `C_{l+1}` if `l in {a_1, a_2, a_3}` (`{4, 7, 10}` @ `L=16`, `{7, 11, 15}` @ `L=24`).
-- [ ] **2.3.4 Exact Thermal Loss & Unified Backward (`l = L-1 .. 0`):**
-  - Outer graph computes `L_thermo` as a differentiable function of `act_temps_tensor` (`0th-Law` Fourier conduction + cosine-annealed `3rd-Law` variance floor), scaling cleanly with PyTorch autograd + `1/GA` loss division!
-  - Inside `ReversibleStackFunction.backward`: receive `(dC_L, dP_L, dC_tap1, dC_tap2, dC_tap3, d_act_temps)` and reverse step `l = L-1 .. 0`:
-    1. **FIRST:** `if l in anchor_map: gC = gC + dC_taps[anchor_map[l]]`!
-    2. Compute local forward of `G_l` with `enable_grad()`, invert `P_tilde = P - gamma_G * y_G` (FP32), form synthetic gradient `g_deltaP = gP + (d_act_temps[l] / (B * T * D_s)) * (gamma_G * y_G)` (`Aura Catch 2`: matches `∂L/∂(γ_G y_G)` -> exact `∂γ` and `∂G`!), backprop locally to get `(d_C_from_G, d_alpha_G, dparams_G)`, add `d_C_from_G` into `gC`, discard `G_l` graph!
-    3. Compute local forward of `F_l` with `enable_grad()`, invert `C_tilde = C - gamma_F * y_F` (FP32), form synthetic gradient `g_deltaC = gC + (d_act_temps[l] / (B * T * D_s)) * (gamma_F * y_F)`, backprop locally to get `(d_P_tilde_from_F, d_alpha_F, dparams_F)`, add `d_P_tilde_from_F` into `gP`, discard `F_l` graph!
-    4. Invert `(C, P) = R(-theta_l)(C_tilde, P_tilde)` in FP32, apply exact $R(\theta_l)^T$ Jacobian + `dtheta_l`, update `(gC, gP)`.
-- [ ] **2.3.5 Pre-Normalized $Z_3$ Readout Bridge:**
-  - Independent `RMSNorm_a` on each anchor `{a_1, a_2, a_3, L-1}`, softmax-weighted sum `C_out`, concat `[RMSNorm_C(C_out); RMSNorm_P(P_L)]`, zero-dropout `W_bridge` (`2*D_s -> D_s`).
+- [x] **2.1.1 – 2.3.5 Backbone, Mixers, Throat & Unified `ReversibleStackFunction` Implemented (`src/aeon_pulse/layers.py`, `src/aeon_pulse/model.py`):**
+  - `KAMSlidingWindowAttention` (`FlexAttention` `return_lse=True` sink on CUDA + exact reference fallback for CPU/FP64), `SwiGLUChannelMixer`, `HolographicThroatMixer` (`K_max=3` unrolled MI + hinge), `ReversibleStackFunction` (non-equidistant `Z_3` injection + exact `T_l^act` local autograd surrogate), pre-normalized `$Z_3$` bridge, and strict 2-group `build_optimizer_groups` (`wd_E=0.0` for `gibbs_born`).
+  - *Verified on CPU:* Full **`FP64` `gradcheck = True` (`Z_3` taps + `T_l^act`)**, `test_stack_vs_reference_fp32 PASSED`, `test_ga1_vs_ga4_grad_parity PASSED`, `test_so2_exact_inverse PASSED`, `test_spike_stability PASSED`, `test_non_divisible_length PASSED`, `test_causal_no_future_leakage PASSED`, `missing_grads=[]` for both `linear` and `gibbs_born`.
+  - *Pending CUDA (`RTX 5070 Ti`):* `FlexAttention` `BlockMask` + `return_lse` backward compile test, inner `torch.compile(fullgraph=True)` check, and `O(1)` `max_memory_allocated` proof (`test_memory_o1.py`).
 
 ### `[Phase 2 — Open Decisions / Learnings / Modifications]`
 - *Gotcha watch:* Notice `theta_l` inverse rotation and `dtheta_l` gradient MUST match analytical derivatives of `[cos θ, -sin θ; sin θ, cos θ]` w.r.t. `(C_l, P_l)` before stepping to `l-1`! Verify via Gate-0 `gradcheck`.

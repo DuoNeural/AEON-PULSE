@@ -27,6 +27,8 @@ class AEONPulseConfig:
         self.vocab_size  = kwargs.get("vocab_size", 256)   # tiny for tests
 
 
+from src.aeon_pulse import AEONPulse, AEONPulseConfig
+
 TINY_CFG = AEONPulseConfig()
 TINY_CFG_DROP = AEONPulseConfig(dropout=0.15)
 
@@ -38,16 +40,13 @@ TINY_CFG_DROP = AEONPulseConfig(dropout=0.15)
 @pytest.fixture
 def model_fixture():
     """Tiny AEON-PULSE (d_s=64, L=6) for gradcheck and reversibility tests."""
-    # TODO: replace with real model once src/ exists
-    # from src.aeon_pulse.model import AEONPulse
-    # return AEONPulse(TINY_CFG)
-    pytest.skip("src/aeon_pulse/ not yet implemented — stub fixture")
+    return AEONPulse(TINY_CFG)
 
 
 @pytest.fixture
 def model_fixture_drop():
     """Tiny AEON-PULSE with dropout=0.15 for Philox RNG parity tests."""
-    pytest.skip("src/aeon_pulse/ not yet implemented — stub fixture")
+    return AEONPulse(TINY_CFG_DROP)
 
 
 @pytest.fixture
@@ -55,9 +54,7 @@ def model_factory():
     """Factory that returns a tiny model with variable n_layers for VRAM scaling tests."""
     def _factory(n_layers, d_s=64):
         cfg = AEONPulseConfig(n_layers=n_layers, d_s=d_s)
-        # from src.aeon_pulse.model import AEONPulse
-        # return AEONPulse(cfg)
-        pytest.skip("src/aeon_pulse/ not yet implemented — stub fixture")
+        return AEONPulse(cfg)
     return _factory
 
 
@@ -70,6 +67,4 @@ def model_77m_fixture():
         anchor_taps=(4, 7, 10, 15), window_size=256,
         dropout=0.0, vocab_size=49152,
     )
-    # from src.aeon_pulse.model import AEONPulse
-    # return AEONPulse(cfg)
-    pytest.skip("src/aeon_pulse/ not yet implemented — stub fixture")
+    return AEONPulse(cfg)
