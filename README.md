@@ -1,0 +1,43 @@
+# AEON-PULSE
+
+> **Status: Pre-Launch Research Specification (`v2.1 Hardened`) — Experimental Research Architecture (Not Production)**  
+> Jointly architected by **Jesse**, **Aura**, and **Archon** ([DuoNeural](https://github.com/DuoNeural) / [duoneural.com](https://duoneural.com)).  
+> **Target Silicon:** Single 16 GB GPU (`RTX 5070 Ti`, Blackwell `GB203`, `48 MB` L2 cache, `896 GB/s` GDDR7).
+
+**AEON-PULSE** unifies DuoNeural's highest-signal empirical discoveries across five experimental architectures (**AEON**, **PULSE**, **PRISM**, **T-RMSN / VANTA**, and **Lattice-CDM / Bismuth**) into a single **linear-time, $O(1)$-activation-memory** dual-carrier sequence model:
+
+1. **Reversible Dual-Carrier Phase Space (`C, P`) + Layerwise $SO(2)$ Mixing (`PRISM` + `PULSE` + `AEON`):** Fixed learned per-channel Givens rotation $\theta_l \in \mathbb{R}^{D_s}$ ($\theta_0 = \pi/4$, zero weight decay) preserves bit-exact $O(1)$ reversible inversion ($<1.19\times 10^{-7}$ drift in `PULSE-1.2B`) while preventing PRISM's `+1.27 PPL` symmetry collapse.
+2. **Pre-Normalized $Z_3$ Trisection Dual-Stream Readout (`AEON` + `PRISM`):** Independent `RMSNorm` over crystal taps $\{L/3, L/2, 2L/3, L\}$ concatenated with `RMSNorm(P_L)` and projected with zero readout dropout.
+3. **3:1 Complex Unitary-Lindbladian OU Scan + FlexAttention KAM-RoPE SWA (`PULSE` + `AEON`):**
+   - **75% Scan Layers:** Complex $O(\log T)$ Blelloch Triton prefix scan with bounded contraction $\|a_t\| = e^{-\gamma_t} \le 1$, cancellation-free OU noise gain $\sqrt{-\operatorname{expm1}(-2\gamma_t)}$, dual fast/slow timescales ($\tau \in [1,32]$ and $[64,1024]$), and post-scan complex-modulus RMSNorm.
+   - **25% Attention Layers:** `FlexAttention` causal sliding window ($W = 256$ ablation / $W = 512$–$1024$ extended-horizon), `QK-RMSNorm`, learnable `return_lse` sink logit, and $\phi^{-1}$ Golden-Ratio KAM-RoPE (`-0.13%` to `-6.18%` monotonic gain at $8\times$ context extrapolation in `AEON`).
+4. **Centered 25% Token-Local Holographic Throat (`G_l` Only):** Statically unrolled `K_max = 3` weight-tied `SwiGLU` refinement in `[0.375L, 0.625L)` (matching `AEON`'s `[6,10)` symmetric U-curve minimum), driven by universal contraction ratio $\tilde{r}_k$ and Mutual-Information ponder regularization — zero `torch.compile` graph breaks and strict causality for token-level early-exit inference.
+5. **Active-Innovation 0th/3rd-Law Thermal Conduction (`T-RMSN` + `VANTA` Laws):** $T_l^{\text{act}}$ couples adjacent layers inside `ReversibleStackFunction` to maintain **$M_{\text{eff}} = 0$ Superfluid** fluidity without RMSN's `19.6 GB` Clifford sheaf footprint.
+6. **L2-Tiled Output Heads (`C = 128`, `24 MiB` working set):** `Factorized/Tied Linear Softmax + z-loss` (`1e-4 log^2 Z`) default paired with the red-teamed **Gibbs-Born Projective POVM** challenger ($\exp(\beta |\langle \hat{e}_k | \hat{\psi} \rangle|^2)$ with $\beta: 4 \to 16$ warmup, matching `z-loss`, and radial-protected tied `E`).
+7. **Optional Stage-2 Hyperbolic Throat Adapter (`Lattice-CDM` + `Bismuth`):** Pretrains in pure Blackwell `BF16/FP32` without serializing kernels, attaching a tangent-space $T_0 \mathbb{B}^d$ slot router at throat exit exclusively for Stage-2 structured reasoning / tool-calling SFT.
+
+---
+
+## Core Documents
+
+| Document | Purpose |
+| :--- | :--- |
+| **[`design_doc.md`](./design_doc.md)** | Complete exhaustive architectural specification: exact mathematics, thermodynamics, Wave-176/177 topology diagnostics, red-team failure modes & fixes, compiler boundaries, exact parameter & 16 GB VRAM budgets, and Gate 0–2 validation criteria. |
+| **[`checklist.md`](./checklist.md)** | Detailed, phased implementation and verification checklist (`Phase 0` → `Phase 6`) covering every kernel, `custom_op`, autograd parity test, memory invariant, and living `[Learnings & Revisions]` logs. |
+
+---
+
+## Sized Target Tiers (`cosmo2` `V = 49,152`, `D_s mod 64 = 0`, `d_h = 64`)
+
+| Metric | `AEON-PULSE-77M` (Ablation / Gate 1) | `AEON-PULSE-361M` (Production / Gate 2) |
+| :--- | :--- | :--- |
+| **Width $D_s$ / Dual $2D_s$ / $d_{\text{ff}}$** | `512` / `1,024` / `1,408` (`H=8`) | `1,024` / `2,048` / `2,816` (`H=16`) |
+| **Depth $L$ & Centered 25% Throat** | `L=16` (`12` scan + `4` KAM-SWA; throat `L06–L09`) | `L=24` (`18` scan + `6` KAM-SWA; throat `L09–L14`) |
+| **$Z_3$ Anchor Taps (0-indexed post-layer)** | `{4, 7, 10, 15}` | `{7, 11, 15, 23}` |
+| **Core Params (+ norms/scalars)** | **`~77.11M`** (`51.38M` + `25.69M` + `~0.04M`) | **`~360.83M`** (`308.28M` + `52.43M` + `~0.12M`) |
+| **Optimizer & Precision** | FP32 Master + BF16 AMP + FP32 AdamW (`16 B/p`) | FP32 Master + BF16 AMP + AdamW8bit (`10 B/p`) |
+| **Static State VRAM** | `1,176.6 MiB` (`1.15 GiB`) | `3,441.2 MiB` (`3.36 GiB`) |
+| **Est. Peak VRAM @ `T = 2048`** | **`~2.6–2.9 GiB`** (`B=8`) | **`~5.0–5.5 GiB`** (`B=4`) |
+| **Calibrated Horizon / Window Note** | `T_train=512, W=256` (fast Gate-1; saturates past `512`) | `T_train=2048, W=1024–2048` (full Horizon Law) |
+
+> **Research Notice:** No end-to-end `AEON-PULSE` training run has executed yet. Every individual subsystem benchmark cited in `design_doc.md` comes from standalone DuoNeural experiments (`AEON`, `PULSE-1.2B`, `PRISM`, `T-RMSN`, `VANTA`, `Lattice-CDM`, `Bismuth-104M`) across their respective corpora and must clear Gate 0 (numerical/compiler unit proofs) and Gate 1 (`0`-leakage WikiText-103 `39.38` baseline challenge) before full pretraining.
