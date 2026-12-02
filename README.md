@@ -40,4 +40,11 @@
 | **Est. Peak VRAM @ `T = 2048`** | **`~2.6–2.9 GiB`** (`B=8`) | **`~5.0–5.5 GiB`** (`B=4`) |
 | **Calibrated Horizon / Window Note** | `T_train=512, W=256` (fast Gate-1; saturates past `512`) | `T_train=2048, W=1024–2048` (full Horizon Law) |
 
-> **Research Notice:** No end-to-end `AEON-PULSE` training run has executed yet. Every individual subsystem benchmark cited in `design_doc.md` comes from standalone DuoNeural experiments (`AEON`, `PULSE-1.2B`, `PRISM`, `T-RMSN`, `VANTA`, `Lattice-CDM`, `Bismuth-104M`) across their respective corpora and must clear Gate 0 (numerical/compiler unit proofs) and Gate 1 (`0`-leakage WikiText-103 `39.38` baseline challenge) before full pretraining.
+> **Research Notice:** `AEON-PULSE` is active **experimental research software** (not production). Gate 0 (`13.52×` Triton Blelloch complex OU `custom_op`, FP64 gradcheck `9/9`, bit-exact `O(1)` reversible depth spread `+4.6 MiB` across `L=8/16/24`) is **PASSED**, and **Gate 1 (`AEON-PULSE-77M` on `0`-leakage WikiText-103)** is underway on `RTX 5070 Ti`:
+
+## Gate-1 Experimental Runs (`77.67M`, `0`-Leakage `WT103`, `245.76M` tokens, `T_train=512, W=256`)
+
+| Run | Head | Peak VRAM | Speed | `0`-Overlap `WT103` PPL (`T=512` / `T=256`) | Extrapolation (`T=256→2048` `last-64`) | Key Diagnostics (`probe_aeon_pulse.py`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`gate1_77m_linear`** | `linear` (`z-loss 1e-4`) | **`2.15 GiB`** | **`15,060 tok/s`** | **`42.42`** (`T=512`) / **`45.10`** (`T=256`) | **`37.47 → 37.29 → 37.31 → 37.32`** (**`-0.39% @ 8×`**) | **`corr(k, ent) = +0.2732`, `corr(k, ce) = +0.1448`** (`k_mean=1.578`); `PR_delta_rel(L10)=0.2857`; `AdS c_7` `gamma_F` U-bowl (`0.454` throat); all 4 `Z_3` taps active! |
+| **`gate1_77m_gibbs`** | `gibbs_born` (`β: 4→16`, `wd_E=0`) | *Running* | *Running* | *Pending `15k`* | *Pending `15k`* | Live on `RTX 5070 Ti` (`GPU 1`) testing radial-protected Gibbs-Born POVM vs Linear baseline. |

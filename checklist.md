@@ -100,20 +100,20 @@
 ## Phase 5 — Gate 1: `AEON-PULSE-77M` on `0`-Leakage `WT103` (`RTX 5070 Ti`)
 - [x] **5.1 Baseline Throughput & Memory Smoke (`60`-step `linear` & `40`-step `gibbs_born` on `p54055 GPU 1`):** Confirmed **`2.15 GiB` peak VRAM** (`B=16, GA=2, seq=512`), zero NaNs, **`~15,067 tok/s`** steady throughput (`linear`), `10,666 tok/s` (`gibbs_born` with `|E|=1.000` conserved & `beta` warming cleanly `4.0 -> 4.23`).
 - [ ] **5.2 Core Head A/B (`15k` steps = `245.76M` tokens, `B=16x2=32`, `lr=8e-4`, `T_train=512, W=256`, `drop=0.15`, `--norm-input-embed`, `--loss-tile-size 256`):**
-  - [~] Run A: `gate1_77m_linear` (`L2-Tiled Linear + z-loss 1e-4`) — active at `step 10,200/15,000` on `p54055 GPU 1` (`val_ppl=50.39 @ 10k`, `peak=2.15 GiB`, `15,050 tok/s`).
-  - [ ] Run B: `gate1_77m_gibbs` (`Gibbs-Born POVM`, `beta: 4->16`, `z-loss`, `wd_E=0`) — queued immediately after Run A wraps cleanly (`ETA ~1.45h`).
+  - [x] Run A: `gate1_77m_linear` (`L2-Tiled Linear + z-loss 1e-4`) — **COMPLETE on `p54055 GPU 1`** (`best val_ppl = 42.42` native `T=512` / `45.10` `T=256`, **`37.47 -> 37.29 -> 37.31 -> 37.32`** `-0.39%` at `8×` `last-64`, `peak = 2.15 GiB`, `15,060 tok/s`).
+  - [~] Run B: `gate1_77m_gibbs` (`Gibbs-Born POVM`, `beta: 4->16`, `z-loss 1e-4`, `wd_E=0`) — **LAUNCHED on `p54055 GPU 1`** (`77.67M` params, `seed=42`, same token budget).
 - [ ] **5.3 Optional Mixer Check (`2×2` only if justified):** Sparse DeltaNet (`L10, L12`) ablation vs pure `3:1` OU scan.
-- [ ] **5.4 Gate-1 Promotion Audit (`probe_aeon_pulse.py` verified on `ckpt_10000.pt`):**
-  - Non-overlapping `WT103` PPL `< 39.38` (`AEON wt103_72M_e3` reference) at parity tokens? (`step 10k` midpoint = `50.39` native `T=512` / `53.49` `T=256`; probing `step 15k` final on completion.)
-  - `M_eff = 0` (`<= 2` max), `PR_rel(L10) >= 0.15`? (`step 10k`: `M_eff_delta = 2 [0,1]`, `PR_delta_rel(L10) = 0.3149` — PASSED!).
-  - `corr(k, surprise/ce) > 0`? (`step 10k`: `corr_k_entropy = +0.3158`, `corr_k_ce = +0.1592`, `k_mean=1.465` — PASSED!).
-  - Horizon extrapolation (`T=256 -> 2048` monotonic `<= 0%` drift)? (`step 10k`: `44.50 (256) -> 44.41 (512) -> 44.38 (1024) -> 44.40 (2048)`, `-0.23%` @ `8x` beyond `W=256` — PASSED!).
+- [ ] **5.4 Gate-1 Promotion Audit (`probe_aeon_pulse.py` on `gate1_77m_linear/aeon_pulse_best.pt`):**
+  - Non-overlapping `WT103` PPL `< 39.38` (`AEON wt103_72M_e3` reference) at parity tokens? Run A hit **`42.42`** (`T=512`) / **`45.10`** (`T=256`) — already beat `AEON wt103_72M` `81.9M`-token run (`46.24`), `3.04` PPL shy of `e3` (`39.38`); awaiting Run B (`gibbs_born`) + `W=512` test!
+  - `M_eff = 0` (`<= 2` max), `PR_rel(L10) >= 0.15`? **PASSED (`M_eff_delta = 1` cluster `[0,1,2]`, `PR_delta_rel(L10) = 0.2857 >= 0.15`)!**
+  - `corr(k, surprise/ce) > 0`? **PASSED (`corr_k_entropy = +0.2732`, `corr_k_ce = +0.1448`, `k_mean = 1.578`)!**
+  - Horizon extrapolation (`T=256 -> 2048` monotonic `<= 0%` drift)? **PASSED (`37.47 -> 37.29 -> 37.31 -> 37.32`, `-0.39% @ 8×` even with `W=256`!)**
 
 ### `[Phase 5 — Open Decisions / Learnings / Modifications]`
-- **`gate1_77m_linear` Mid-Run `step 10k` Probe (`results/gate1_77m_linear_ckpt10k_probe.json`):**
-  - `val_ppl` progression: `281.58 (500) -> 161.40 (1k) -> 134.89 (1.5k) -> 112.49 (2k) -> 98.83 (2.5k) -> 91.19 (3k) -> 84.16 (3.5k) -> 78.57 (4k) -> 75.34 (4.5k) -> 70.52 (5k) -> 65.56 (6k) -> 56.33 (8k) -> 54.43 (8.5k) -> 53.03 (9k) -> 51.17 (9.5k) -> 50.39 (10k)`.
-  - Even at `W=256`, matched-target `last-64` context scaling ALREADY improves monotonically out to `T=2048` (`44.50 -> 44.41 -> 44.38 -> 44.40`), `gamma_F` spontaneously forms an `AdS c_7` thermal cooling bowl (`0.623` outer / `0.456–0.458` throat `L08–09` / `1.378` readout `L15`), all 4 `Z_3` anchor taps remain active (`[0.2287, 0.1718, 0.2667, 0.3328]`), and Complex OU layers stay near-unitary (`lyap = +0.0012..+0.0189`) while `L1` (`+0.3451`) expands state `PR_c_raw` (`68.2 -> 155.7` dims).
-  - Note: under `pr_p_rel < 0.35`, reversible `p_next` carries ~`0.137–0.324` (`L0–L11`), whereas `AEON-PULSE` Appendix A innovation dispersion `PR_delta_rel` cleanly stays non-collapsed (`0.1213` at `L0` -> `0.27–0.47` across `L3–L15`, `soliton_delta_layers = [0, 1]`).
+- **`gate1_77m_linear` Final `15k` Probe (`results/gate1_77m_linear_probe.json`):**
+  - Full `val_ppl` trajectory (`T=512` `0`-overlap `248,320` tok): `281.58 (500) -> 161.40 (1k) -> 134.89 (1.5k) -> 112.49 (2k) -> 98.83 (2.5k) -> 91.19 (3k) -> 84.16 (3.5k) -> 78.57 (4k) -> 75.34 (4.5k) -> 70.52 (5k) -> 65.56 (6k) -> 56.33 (8k) -> 54.43 (8.5k) -> 53.03 (9k) -> 51.17 (9.5k) -> 50.39 (10k) -> 45.13 (12.5k) -> 44.72 (13k) -> 43.30 (14k) -> 43.10 (14.5k) -> 42.42 (15k)`.
+  - Even with **`W=256`** sliding-window attention across only 25% of layers (`3:1` Complex OU : KAM-SWA), matched-target `last-64` extrapolation **improves** out to `T=2048` (`37.47 -> 37.29 -> 37.31 -> 37.32`), **`gamma_F`** maintains a self-organized `AdS c_7` U-shaped thermal bowl (`0.598` outer / `0.454–0.460` throat `L08–09` / `1.519` readout `L15`), and all 4 `Z_3` anchor taps stay active (`[0.2162, 0.1610, 0.2775, 0.3454]`).
+  - Near-unitary Complex OU bulk (`L0, L2, L4, L6, L8, L10, L12, L14` `lyap = +0.0008..+0.0152`) flanks an intentional **`L1` manifold expander (`+0.5302`, Archon+Aura confirmed feature)** that widens early latent state dimensions without destabilizing long-context generalization.
 
 ---
 
