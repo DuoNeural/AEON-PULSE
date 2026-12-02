@@ -51,7 +51,11 @@ def make_tiny_input(B=2, T=16, d_s=64, device=DEVICE, requires_grad=True):
 
 
 def reference_forward(model, c0, p0):
-    """Non-reversible eager reference: applies each layer without reversible storage."""
+    """Non-reversible eager reference: applies each layer without reversible storage.
+    NOTE: act_temps stay on the autograd graph (not detached) so L_thermo gradcheck
+    correctly exercises the T_l^act -> loss path. Inside ReversibleStackFunction the
+    adjoint is computed before splitting gamma and F_l (Aura's gradcheck note).
+    """
     c, p = c0, p0
     taps = {}
     act_temps = []
@@ -59,7 +63,7 @@ def reference_forward(model, c0, p0):
         c, p = layer.forward_pair(c, p)
         if l in model.anchor_indices:
             taps[l] = c.clone()
-        # T_l^act = ||gamma_F * F_l||^2 + ||gamma_G * G_l||^2 (detached during fwd)
+        # keep act_temp on graph (scalar, requires_grad=True) for L_thermo parity check
         act_temps.append(layer.last_act_temp)
     return c, p, taps, act_temps
 
