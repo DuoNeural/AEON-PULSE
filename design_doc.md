@@ -360,11 +360,14 @@ Deeper networks require proportionally lower peak learning rates (`~ -1e-4` per 
 
 Both `T_train` (context horizon learned) and `W` (attention capacity window) scale perplexity, requiring **`W >= T_train`** to prevent attention window saturation:
 
-| Config | `T_train` | `W` | Native Val PPL | `T = 2048` (`last-64`) | Extrapolation Behavior |
+| Config | `T_train` | `W` | Native Val PPL | `T = 2048` (`last-64`) | Extrapolation / Paired Finding |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `AEON v3.5/v4.0/v4.1` (`N=3`) | `512` | `512` | `101.92 ± 1.84` | `95.20 ± 2.31` | Saturated past `W=512` |
-| `AEON v4.2` (`seed=42`) | `1024` | `512` | `96.84` (`@T=1024`) | `97.84` | **Saturates** past `W=512` (`T=1024=97.84 -> T=2048=97.84`) |
-| `AEON v4.3` (`seed=43`) | `1024` | `1024` | **`94.69`** (`@T=1024`) | **`91.55`** | **MONOTONIC (`-6.18% @ 8×`!)** |
+| `AEON v4.2` (`seed=42`) | `1024` | `512` | `96.84` (`@T=1024`) | `97.84` | **Saturates** past `W=512` (paired baseline) |
+| `AEON v4.3` (`seed=43`) | `1024` | `1024` | `94.69` (`@T=1024`) | `91.55` | **MONOTONIC (`-6.18% @ 8×`!)** |
+| `AEON v4.4` (`seed=42`) | `1024` | `1024` | `94.74` (`@T=1024`) | **`90.84`** | **Paired `-2.10` native & `-7.00` `@2048`** vs `v4.2` (`M_eff=0`) |
+| `AEON v4.5` (`seed=44`) | `1024` | `1024` | `94.87` (`@T=1024`) | `90.25` (`90.13` `@1024`) | **Completes `N=3` (`seed=42,43,44`) lock** |
+| **`N=3` Mean (`W=1024`)** | `1024` | `1024` | **`94.77 ± 0.09`** | **`90.88 ± 0.65`** | **`< 0.1` PPL spread; `-7.15` native vs `W=512` (`N=3`)** |
 
 - **Interpretation Note:** `AEON-PULSE-77M` (`T_train=512, W=256`) will saturate beyond `T=256–512` by design (valid for fast architecture A/B comparison, **not** an exhaustion of `AEON-PULSE` context scaling); `361M` (`W=1024–2048, T_train=2048`) unlocks full monotonic scaling.
 
