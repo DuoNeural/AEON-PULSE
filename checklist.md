@@ -102,8 +102,10 @@
 - [x] **5.2 Core Head A/B (`15k` steps = `245.76M` tokens, `B=16x2=32`, `lr=8e-4`, `T_train=512, W=256`, `drop=0.15`, `--norm-input-embed`, `--loss-tile-size 256`):**
   - [x] Run A: `gate1_77m_linear` (`L2-Tiled Linear + z-loss 1e-4`) — **COMPLETE on `p54055 GPU 1`** (`best val_ppl = 42.42` native `T=512` / `45.10` `T=256`, **`37.47 -> 37.29 -> 37.31 -> 37.32`** `-0.39%` at `8×` `last-64`, `peak = 2.15 GiB`, `15,060 tok/s`).
   - [x] Run B: `gate1_77m_gibbs` (`Gibbs-Born POVM`, `beta: 4->21.19`, `z-loss 1e-4`, `wd_E=0`) — **COMPLETE on `p54055 GPU 1`** (`best val_ppl = 66.79` native `T=512` / `70.31` `T=256`, `59.91 -> 59.42 -> 59.38 -> 59.40` `-0.85%` at `8×`, `peak = 2.46 GiB`, `10,651 tok/s`; `gibbs_beta` LR-starved ceiling induced all-layer `lyap > 0` without divergence — needs dedicated `10x` beta LR group / `~40` init in future ablation).
-- [~] **5.2b Horizon-2D (`W=512` Window Scaling):**
-  - [~] Run C: `gate1b_77m_linear_W512` (`linear + z-loss 1e-4`, `T_train=512, W=512`, `15k` steps) — **LAUNCHED on `p54055 GPU 1`** testing full-window `W=512` context scaling toward `< 39.38` Gate-1 pass!
+- [x] **5.2b Horizon-2D (`W=512` Window Scaling):**
+  - [x] Run C: `gate1b_77m_linear_W512` (`linear + z-loss 1e-4`, `T_train=512, W=512`, `15k` steps) — **COMPLETE on `p54055 GPU 1`** (`best val_ppl = 42.11` native `T=512` / `45.27` `T=256`, **`38.30 -> 37.18 -> 36.92 -> 36.92`** `-3.62%` **`SUB-37`**, `corr_k_entropy = +0.3122, corr_k_ce = +0.1735`, `peak = 2.15 GiB`, `15,059 tok/s`).
+- [~] **5.2c Wave-178 `T=1024, W=1024` Continuation (`15k -> 30k`):**
+  - [~] Run D: `gate1c_77m_linear_T1024_cont` (`--resume gate1b`, `seq=1024, W=1024`, `B=8x4`, `30k` steps) — **LAUNCHED on `p54055 GPU 1`** chasing `< 39.38` Gate-1 promotion!
 - [ ] **5.3 Optional Mixer Check (`2×2` only if justified):** Sparse DeltaNet (`L10, L12`) ablation vs pure `3:1` OU scan.
 - [ ] **5.4 Gate-1 Promotion Audit (`probe_aeon_pulse.py` on `gate1_77m_linear/aeon_pulse_best.pt`):**
   - Non-overlapping `WT103` PPL `< 39.38` (`AEON wt103_72M_e3` reference) at parity tokens? Run A hit **`42.42`** (`T=512`) / **`45.10`** (`T=256`) — already beat `AEON wt103_72M` `81.9M`-token run (`46.24`), `3.04` PPL shy of `e3` (`39.38`); awaiting Run B (`gibbs_born`) + `W=512` test!
